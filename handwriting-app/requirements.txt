@@ -1,0 +1,7 @@
+flask>=3.0
+pymupdf>=1.25
+pymupdf-fonts>=1.0.5
+opencv-python-headless>=4.8
+numpy>=1.26
+pillow>=10.0
+pytesseract>=0.3.10

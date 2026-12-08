@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LaTeX to Handwriting</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>LaTeX to Handwriting</h1>
+  <p>Turn a typeset PDF into a page written in your own hand.</p>
+</header>
+<main>
+
+<section id="step-profile">
+  <h2><span class="num">1</span> Handwriting profile</h2>
+  <div class="row">
+    <label for="profile-select">Profile</label>
+    <select id="profile-select"></select>
+    <input id="profile-name" placeholder="new profile name" maxlength="40" aria-label="New profile name">
+    <button id="profile-create" class="secondary">Create</button>
+    <button id="profile-delete" class="danger" hidden>Delete profile</button>
+  </div>
+  <p id="profile-status" class="muted">Create a profile to begin.</p>
+</section>
+
+<section id="step-sample" hidden>
+  <h2><span class="num">2</span> Teach it your handwriting</h2>
+  <div class="tabs" role="tablist">
+    <button role="tab" aria-selected="true" data-tab="tab-template">Template sheet <small>most accurate</small></button>
+    <button role="tab" aria-selected="false" data-tab="tab-freeform">Free-form sample</button>
+  </div>
+
+  <div id="tab-template" class="tab">
+    <ol>
+      <li><a href="/api/template.pdf">Download the template</a> (3 pages) and print it at 100% scale.</li>
+      <li>Write each character in its box with a dark pen, resting on the blue line.</li>
+      <li>Scan or photograph each page and upload them here (images or a PDF scan, any order).</li>
+    </ol>
+    <div class="row">
+      <input type="file" id="template-files" accept="image/*,application/pdf" multiple>
+      <button id="template-upload">Read template pages</button>
+    </div>
+    <p id="template-status" class="muted" role="status"></p>
+  </div>
+
+  <div id="tab-freeform" class="tab" hidden>
+    <p>Upload a photo or scan of your writing: words, numbers and mathematics on plain paper.
+       The app cuts it into separate characters and you confirm what each one is.
+       Letters must not touch each other, so joined-up writing will not split correctly.</p>
+    <div class="row">
+      <input type="file" id="freeform-files" accept="image/*,application/pdf" multiple>
+      <button id="freeform-upload">Find characters</button>
+    </div>
+    <p id="freeform-status" class="muted" role="status"></p>
+    <div id="labeller" hidden>
+      <p>Type the character under each piece. Leave a box empty to ignore that piece.
+         Click a symbol to put it in the selected box.</p>
+      <p class="muted">The boxes are pre-filled with automatic guesses. They are often wrong,
+         and always wrong for Greek letters and mathematical symbols, so check every one.</p>
+      <div id="palette" class="palette"></div>
+      <div id="label-lines"></div>
+      <div class="row">
+        <button id="freeform-save">Add labelled characters to profile</button>
+        <span id="label-count" class="muted"></span>
+      </div>
+    </div>
+  </div>
+
+  <details id="glyph-details">
+    <summary>Characters in this profile</summary>
+    <p id="missing" class="muted"></p>
+    <div id="glyph-grid" class="glyph-grid"></div>
+  </details>
+</section>
+
+<section id="step-convert" hidden>
+  <h2><span class="num">3</span> Convert a PDF</h2>
+  <div class="row">
+    <input type="file" id="pdf-file" accept="application/pdf">
+  </div>
+  <div class="row options">
+    <label>Ink <select id="opt-ink"></select></label>
+    <label>Paper <select id="opt-paper"></select></label>
+    <label>Messiness <input type="range" id="opt-mess" min="0" max="2" step="0.1" value="1"></label>
+    <label>Quality
+      <select id="opt-dpi">
+        <option value="150">Draft</option>
+        <option value="200" selected>Normal</option>
+        <option value="300">High</option>
+      </select>
+    </label>
+  </div>
+  <div class="row">
+    <button id="convert">Convert to handwriting</button>
+    <a id="download" class="button" hidden>Download PDF</a>
+  </div>
+  <p id="convert-status" class="muted" role="status"></p>
+  <iframe id="preview" title="Converted PDF preview" hidden></iframe>
+</section>
+
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>
