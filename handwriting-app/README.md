@@ -8,14 +8,38 @@ A small local web app that rewrites a LaTeX-generated PDF in your own handwritin
 
 ## Run it
 
+### Linux and macOS
+
 ```bash
 cd handwriting-app
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python app.py            # then open http://127.0.0.1:5000
+python app.py --open     # opens http://127.0.0.1:5000 in your browser
 ```
 
-Optional: install [Tesseract](https://github.com/tesseract-ocr/tesseract) (`apt install tesseract-ocr`, `brew install tesseract`) to get pre-filled guesses when labelling a free-form sample. The app works without it.
+### Windows
+
+1. Install **Python 3.11 or newer** (64-bit) from [python.org](https://www.python.org/downloads/windows/). In the installer, tick **Add python.exe to PATH**.
+2. Download this project (on GitHub: **Code > Download ZIP**) and extract it: right-click the ZIP and choose **Extract All**. Do not run it from inside the ZIP.
+3. Open the extracted `handwriting-app` folder and double-click **`run_windows.bat`**.
+
+The first run downloads the libraries the app needs (a few minutes, internet required) into a `.venv` folder inside `handwriting-app`; nothing is installed elsewhere on the computer. Your browser then opens at `http://127.0.0.1:5000`. To use the app again later, double-click `run_windows.bat` again. To stop it, close the black window.
+
+Windows may show a security warning the first time, because the file was downloaded from the internet: choose **More info > Run anyway** (or **Run**).
+
+To do the same by hand, in a Command Prompt opened in the `handwriting-app` folder:
+
+```bat
+py -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python app.py --open
+```
+
+To remove the app, delete the folder.
+
+### Optional: better guesses for free-form samples
+
+Install [Tesseract](https://github.com/tesseract-ocr/tesseract) (`apt install tesseract-ocr`, `brew install tesseract`, or the [Windows installer](https://github.com/UB-Mannheim/tesseract/wiki)) to get pre-filled guesses when labelling a free-form sample. On Windows the app finds it in its default install folder. The app works without it.
 
 Everything runs on your machine; nothing is uploaded anywhere. Profiles are stored in `handwriting-app/data/` (git-ignored). Set `HW_PORT`, `HW_HOST` or `HW_DATA` to change the port, bind address or storage folder.
 

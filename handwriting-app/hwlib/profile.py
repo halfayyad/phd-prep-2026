@@ -30,6 +30,27 @@ def px_per_em(labelled_heights, fallback):
     return fallback
 
 
+def write_png(path, image):
+    """Save an image as PNG.  OpenCV's own imwrite cannot open paths with
+    non-ASCII characters on Windows (e.g. a user folder with an accented or
+    Arabic name), so the file is written through Python instead."""
+    ok, buf = cv2.imencode(".png", image)
+    if not ok:
+        raise ValueError("could not encode image")
+    with open(path, "wb") as fh:
+        fh.write(buf.tobytes())
+
+
+def read_grey(path):
+    """Load an image file as greyscale (None if unreadable); see write_png."""
+    try:
+        with open(path, "rb") as fh:
+            data = np.frombuffer(fh.read(), np.uint8)
+    except OSError:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE) if data.size else None
+
+
 def stroke_width(mask):
     """Approximate pen width in pixels of an ink mask."""
     binary = (mask > 127).astype(np.uint8)
@@ -76,7 +97,7 @@ class Profile:
         baseline's row index relative to the top of the mask."""
         gid = uuid.uuid4().hex[:12]
         os.makedirs(self.glyph_dir, exist_ok=True)
-        cv2.imwrite(self.glyph_path(gid), mask)
+        write_png(self.glyph_path(gid), mask)
         h, w = mask.shape
         self.glyphs.append({
             "id": gid, "char": char, "source": source,
@@ -111,7 +132,7 @@ class Profile:
 
     def mask(self, gid):
         if gid not in self._cache:
-            self._cache[gid] = cv2.imread(self.glyph_path(gid), cv2.IMREAD_GRAYSCALE)
+            self._cache[gid] = read_grey(self.glyph_path(gid))
         return self._cache[gid]
 
     def stroke_em(self):

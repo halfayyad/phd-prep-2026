@@ -3,6 +3,7 @@
 Fills the template with a distorted font and degrades it like a phone photo,
 and writes a free-form sample image.  Usage: python tools/make_demo.py OUTDIR
 """
+import io
 import os
 import random
 import sys
@@ -15,17 +16,27 @@ from PIL import Image, ImageDraw, ImageFont
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from hwlib import template as T  # noqa: E402
 
-FONTS = ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
-         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
 DPI = 200
 Z = DPI / 72
+_FACES = [pymupdf.Font("math"), pymupdf.Font("notos")]     # bundled with pymupdf-fonts
+_cache = {}
 
 
-def _font(size):
-    for f in FONTS:
-        if os.path.exists(f):
-            return ImageFont.truetype(f, size)
-    raise SystemExit("needs DejaVu fonts")
+def _font(ch, size):
+    """A PIL font that can draw ``ch`` (None if no bundled font has it)."""
+    for i, face in enumerate(_FACES):
+        if face.has_glyph(ord(ch)):
+            if (i, size) not in _cache:
+                _cache[i, size] = ImageFont.truetype(io.BytesIO(face.buffer), size)
+            return _cache[i, size]
+    return None
+
+
+def _save(path, img, params=()):
+    """cv2.imwrite cannot open non-ASCII paths on Windows; write via Python."""
+    ok, buf = cv2.imencode(os.path.splitext(path)[1], img, list(params))
+    with open(path, "wb") as fh:
+        fh.write(buf.tobytes())
 
 
 def wobble(img, rng, amp=1.6):
@@ -64,17 +75,18 @@ def filled_template(outdir, seed=1):
         draw = ImageDraw.Draw(layer)
         for k, ch in enumerate(T.page_chars(p)):
             x0, y0, x1, y1 = [v * Z for v in T.cell_rect(k)]
-            font = _font(int(rnd.uniform(60, 70)))
+            font = _font(ch, int(rnd.uniform(60, 70)))
             by = y0 + T.CELL_H * Z * T.BASELINE_FRAC + rnd.uniform(-2, 2)
             cx = (x0 + x1) / 2 + rnd.uniform(-8, 8)
-            draw.text((cx, by), ch, font=font, fill=0, anchor="ms")
+            if font is not None:
+                draw.text((cx, by), ch, font=font, fill=0, anchor="ms")
         ink = wobble(np.array(layer), rng)
         ink = cv2.erode(ink, np.ones((2, 2), np.uint8))          # thicker pen
         img = np.array(base)[:, :, ::-1].copy()
         a = (255 - ink)[..., None] / 255.0
         img = (img * (1 - a) + np.array([110, 50, 30]) * a).astype(np.uint8)   # blue pen (BGR)
         path = os.path.join(outdir, f"template_photo_{p + 1}.jpg")
-        cv2.imwrite(path, photo(img, rng, rot90=p % 2), [cv2.IMWRITE_JPEG_QUALITY, 88])
+        _save(path, photo(img, rng, rot90=p % 2), [cv2.IMWRITE_JPEG_QUALITY, 88])
         paths.append(path)
     return paths
 
@@ -88,13 +100,15 @@ def freeform_sample(outdir, seed=2):
     for i, text in enumerate(lines):
         x = 80
         for ch in text:
-            font = _font(72)
+            font = _font(ch, 72)
+            if font is None:
+                continue
             if ch != " ":
                 draw.text((x, 160 + i * 165), ch, font=font, fill=30, anchor="ls")
             x += draw.textlength(ch, font=font) + 14
     out = wobble(np.array(img), rng, amp=1.0)
     path = os.path.join(outdir, "freeform_sample.png")
-    cv2.imwrite(path, out)
+    _save(path, out)
     return path
 
 

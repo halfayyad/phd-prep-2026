@@ -1,4 +1,7 @@
 """Turn scans / photos of handwriting into labelled glyph masks."""
+import os
+import shutil
+
 import numpy as np
 import cv2
 import pymupdf
@@ -252,10 +255,30 @@ def segment_freeform(img):
     return glyphs
 
 
+def _find_tesseract():
+    """Path of the Tesseract program, or None to let pytesseract look on PATH.
+
+    The Windows installer does not add Tesseract to PATH, so its usual
+    install folders are checked as well."""
+    if shutil.which("tesseract"):
+        return None
+    if os.name == "nt":
+        roots = [os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                 os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs")]
+        for root in roots:
+            exe = os.path.join(root or "", "Tesseract-OCR", "tesseract.exe")
+            if root and os.path.isfile(exe):
+                return exe
+    return None
+
+
 def _suggest_labels(grey, glyphs):
     """Pre-fill labels using Tesseract character boxes, when it is installed."""
     try:
         import pytesseract
+        exe = _find_tesseract()
+        if exe:
+            pytesseract.pytesseract.tesseract_cmd = exe
         raw = pytesseract.image_to_boxes(grey, config="--psm 6")
     except Exception:
         return

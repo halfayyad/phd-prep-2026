@@ -1,11 +1,17 @@
 """Web app: LaTeX PDF -> PDF in your own handwriting.
 
-Run:  python app.py   then open http://127.0.0.1:5000
+Run:  python app.py          then open http://127.0.0.1:5000
+      python app.py --open   also opens that page in your browser
 """
 import json
 import os
 import shutil
+import socket
+import sys
+import threading
+import time
 import uuid
+import webbrowser
 from collections import OrderedDict
 
 import cv2
@@ -222,7 +228,26 @@ def convert():
     })
 
 
+def _open_when_ready(host, port):
+    """Open the app in the default browser as soon as the server answers."""
+    target = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    for _ in range(100):
+        try:
+            with socket.create_connection((target, port), timeout=0.5):
+                break
+        except OSError:
+            time.sleep(0.2)
+    else:
+        return
+    webbrowser.open(f"http://{target}:{port}/")
+
+
 if __name__ == "__main__":
     os.makedirs(PROFILES, exist_ok=True)
-    app.run(host=os.environ.get("HW_HOST", "127.0.0.1"),
-            port=int(os.environ.get("HW_PORT", "5000")), debug=False, threaded=True)
+    host = os.environ.get("HW_HOST", "127.0.0.1")
+    port = int(os.environ.get("HW_PORT", "5000"))
+    print(f"LaTeX to Handwriting is running at http://{host}:{port}/")
+    print("Keep this window open while you use it; close it (or press Ctrl+C) to stop.")
+    if "--open" in sys.argv[1:]:
+        threading.Thread(target=_open_when_ready, args=(host, port), daemon=True).start()
+    app.run(host=host, port=port, debug=False, threaded=True)
