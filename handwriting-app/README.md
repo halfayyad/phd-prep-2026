@@ -19,19 +19,27 @@ python app.py --open     # opens http://127.0.0.1:5000 in your browser
 
 ### Windows
 
-1. Install **Python 3.11 or newer** (64-bit) from [python.org](https://www.python.org/downloads/windows/). In the installer, tick **Add python.exe to PATH**.
-2. Download this project (on GitHub: **Code > Download ZIP**) and extract it: right-click the ZIP and choose **Extract All**. Do not run it from inside the ZIP.
-3. Open the extracted `handwriting-app` folder and double-click **`run_windows.bat`**.
+1. **Install Python** (3.11 or newer) from [python.org/downloads](https://www.python.org/downloads/).
+   - If you get the *Python install manager*: click **Install**, accept the suggested answers to its questions, and let it install Python.
+   - If you use the older *Windows installer*: tick **Add python.exe to PATH**, then choose **Install Now**.
+2. **Download this project as a ZIP.** On the project's GitHub page, check that the file list shows a `handwriting-app` folder (if it does not, pick the other branch from the branch button above the file list), then choose **Code > Download ZIP**.
+3. **Extract the ZIP**: right-click it and choose **Extract All**. Do not run the app from inside the ZIP. Leave the extracted folder in Downloads, or move it somewhere with a short path on this computer (not a network drive).
+4. Open the extracted folder, then the folder with the same name inside it, then `handwriting-app`, and double-click **run_windows** (its type is shown as *Windows Batch File*).
 
-The first run downloads the libraries the app needs (a few minutes, internet required) into a `.venv` folder inside `handwriting-app`; nothing is installed elsewhere on the computer. Your browser then opens at `http://127.0.0.1:5000`. To use the app again later, double-click `run_windows.bat` again. To stop it, close the black window.
+The first run downloads the libraries the app needs (several minutes, internet required) into a `.venv` folder inside `handwriting-app`; nothing is installed elsewhere on the computer. Your browser then opens at `http://127.0.0.1:5000`. To use the app again later, double-click `run_windows` again. To stop it, close the black window.
 
-Windows may show a security warning the first time, because the file was downloaded from the internet: choose **More info > Run anyway** (or **Run**).
+If something gets in the way:
+
+- **"Windows protected your PC"** or a security warning appears because the file was downloaded from the internet: choose **More info > Run anyway** (or **Run**).
+- **Windows blocks the file with no "Run anyway" button** (Smart App Control): delete the extracted folder, right-click the downloaded ZIP, choose **Properties**, tick **Unblock**, press **OK**, then extract it again. If Windows still refuses, the app cannot run on that computer while Smart App Control is on.
+- **The black window seems stuck during setup** and its title starts with "Select": you clicked inside it, which pauses it. Press **Esc** in that window.
+- **"DLL load failed"**: install the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) and run `run_windows` again.
 
 To do the same by hand, in a Command Prompt opened in the `handwriting-app` folder:
 
 ```bat
 py -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m pip install --only-binary=:all: -r requirements.txt
 .venv\Scripts\python app.py --open
 ```
 
@@ -73,6 +81,8 @@ Output pages are images (150 to 300 dpi), so the text in the result is not selec
 ```bash
 python tools/make_demo.py demo/
 ```
+
+On Windows, from the `handwriting-app` folder after the first run: `.venv\Scripts\python tools\make_demo.py demo`
 
 writes simulated phone photos of a filled-in template and a free-form sample that you can upload to try the app.
 

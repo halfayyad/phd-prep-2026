@@ -4,12 +4,16 @@ Run:  python app.py          then open http://127.0.0.1:5000
       python app.py --open   also opens that page in your browser
 """
 import json
+import logging
+import mimetypes
 import os
+import re
 import shutil
 import socket
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 import webbrowser
 from collections import OrderedDict
@@ -19,12 +23,17 @@ from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
 from hwlib import extract, render
 from hwlib.charset import PALETTE, TEMPLATE_CHARS
-from hwlib.profile import NAME_RE, Profile, list_profiles
+from hwlib.profile import NAME_RE, Profile, list_profiles, read_grey
 from hwlib.template import build_template_pdf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("HW_DATA", os.path.join(HERE, "data"))
 PROFILES = os.path.join(DATA, "profiles")
+
+# On Windows the registry can map these extensions to types browsers reject.
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/html", ".html")
 
 app = Flask(__name__, static_folder=os.path.join(HERE, "static"), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 80 * 1024 * 1024
@@ -110,10 +119,14 @@ def delete_profile(name):
 
 @app.get("/api/profiles/<name>/glyphs/<gid>.png")
 def glyph_png(name, gid):
-    prof = _profile(name)
-    if not any(g["id"] == gid for g in prof.glyphs):
+    # Served straight from the image file: the profile view asks for hundreds
+    # of these at once, so the glyph list is not re-read for each one.
+    if not NAME_RE.match(name) or not re.fullmatch(r"[0-9a-f]{12}", gid):
         abort(404, "No such glyph.")
-    return _png(prof.mask(gid))
+    mask = read_grey(os.path.join(PROFILES, name, "glyphs", gid + ".png"))
+    if mask is None:
+        abort(404, "No such glyph.")
+    return _png(mask)
 
 
 @app.delete("/api/profiles/<name>/glyphs/<gid>")
@@ -122,7 +135,6 @@ def delete_glyph(name, gid):
     if not any(g["id"] == gid for g in prof.glyphs):
         abort(404, "No such glyph.")
     prof.remove(gid)
-    prof.save()
     return jsonify(_summary(prof))
 
 
@@ -221,33 +233,94 @@ def convert():
         app.logger.exception("conversion failed")
         abort(400, "Could not process that PDF.")
     stem = os.path.splitext(os.path.basename(upload.filename or "document"))[0] or "document"
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in stem)[:60]
+    # HTTP headers are Latin-1 only; the page names the download itself anyway.
+    safe = "".join(c if (c.isascii() and c.isalnum()) or c in "-_" else "_" for c in stem)[:60]
     return Response(pdf, mimetype="application/pdf", headers={
         "Content-Disposition": f"attachment; filename={safe}-handwritten.pdf",
         "X-Report": json.dumps(report, ensure_ascii=True),
     })
 
 
+def _listening(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _is_this_app(host, port):
+    """True if the program answering on host:port is another copy of this app."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{host}:{port}/api/meta", timeout=3) as res:
+            return "palette" in json.load(res)
+    except Exception:
+        return False
+
+
 def _open_when_ready(host, port):
     """Open the app in the default browser as soon as the server answers."""
-    target = "127.0.0.1" if host in ("0.0.0.0", "") else host
     for _ in range(100):
-        try:
-            with socket.create_connection((target, port), timeout=0.5):
-                break
-        except OSError:
-            time.sleep(0.2)
-    else:
+        if _listening(host, port):
+            webbrowser.open(f"http://{host}:{port}/")
+            return
+        time.sleep(0.2)
+
+
+def _console_no_quick_edit():
+    """Windows console: a click inside the window starts a text selection,
+    which pauses every program writing to it, and so every request."""
+    if os.name != "nt":
         return
-    webbrowser.open(f"http://{target}:{port}/")
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetStdHandle.argtypes = [wintypes.DWORD]
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetConsoleMode.restype = wintypes.BOOL
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetConsoleMode.restype = wintypes.BOOL
+        handle = k32.GetStdHandle(0xFFFFFFF6)                  # STD_INPUT_HANDLE
+        mode = wintypes.DWORD()
+        if handle and k32.GetConsoleMode(handle, ctypes.byref(mode)):
+            # clear QUICK_EDIT (0x40) and MOUSE_INPUT (0x10), set EXTENDED_FLAGS (0x80)
+            k32.SetConsoleMode(handle, (mode.value & ~0x0050) | 0x0080)
+    except Exception:
+        pass
 
 
-if __name__ == "__main__":
+def main():
+    _console_no_quick_edit()
     os.makedirs(PROFILES, exist_ok=True)
     host = os.environ.get("HW_HOST", "127.0.0.1")
     port = int(os.environ.get("HW_PORT", "5000"))
-    print(f"LaTeX to Handwriting is running at http://{host}:{port}/")
-    print("Keep this window open while you use it; close it (or press Ctrl+C) to stop.")
-    if "--open" in sys.argv[1:]:
-        threading.Thread(target=_open_when_ready, args=(host, port), daemon=True).start()
+    local = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    want_browser = "--open" in sys.argv[1:]
+
+    # Windows lets two programs listen on one port without complaint, so check first.
+    if _listening(local, port):
+        if _is_this_app(local, port):
+            print(f"The app is already running at http://{local}:{port}/")
+            if want_browser:
+                webbrowser.open(f"http://{local}:{port}/")
+            return
+        busy = port
+        port = next((p for p in range(port + 1, port + 30) if not _listening(local, p)), None)
+        if port is None:
+            sys.exit(f"Port {busy} and the ports after it are in use. Set HW_PORT to a free port.")
+        print(f"Port {busy} is used by another program, so the app is using port {port}.")
+
+    print(f"LaTeX to Handwriting is running at http://{local}:{port}/")
+    print("Keep this window open while you use it. To stop the app, close this window.")
+    if want_browser:
+        threading.Thread(target=_open_when_ready, args=(local, port), daemon=True).start()
+    # Requests are not logged: errors still are.
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
     app.run(host=host, port=port, debug=False, threaded=True)
+
+
+if __name__ == "__main__":
+    main()

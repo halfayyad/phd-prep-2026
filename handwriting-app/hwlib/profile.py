@@ -7,6 +7,7 @@ relative to the baseline, normalised so the writer's x-height is 0.431 em
 import json
 import os
 import re
+import time
 import uuid
 
 import cv2
@@ -28,6 +29,20 @@ def px_per_em(labelled_heights, fallback):
     if len(caps) >= 3:
         return float(np.median(caps)) / CAP_HEIGHT_EM
     return fallback
+
+
+def _retry(action, tries=40, delay=0.05):
+    """Run ``action``, retrying while Windows reports the file as in use.
+
+    Windows refuses to replace or open a file that another thread (or a virus
+    scanner) has open at that instant; a moment later it succeeds."""
+    for attempt in range(tries):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(delay)
 
 
 def write_png(path, image):
@@ -72,8 +87,11 @@ class Profile:
         self.glyphs = []
         self._cache = {}
         if os.path.exists(self.meta_path):
-            with open(self.meta_path, encoding="utf-8") as fh:
-                self.glyphs = json.load(fh)["glyphs"]
+            self.glyphs = _retry(self._load)
+
+    def _load(self):
+        with open(self.meta_path, encoding="utf-8") as fh:
+            return json.load(fh)["glyphs"]
 
     # -- persistence ---------------------------------------------------
     def exists(self):
@@ -84,7 +102,7 @@ class Profile:
         tmp = self.meta_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"glyphs": self.glyphs}, fh, ensure_ascii=False)
-        os.replace(tmp, self.meta_path)
+        _retry(lambda: os.replace(tmp, self.meta_path))
 
     def glyph_path(self, gid):
         if not re.fullmatch(r"[0-9a-f]{12}", gid):
@@ -108,12 +126,16 @@ class Profile:
         return gid
 
     def remove(self, gid):
+        """Delete a glyph and save.  The list is saved before the image goes,
+        so a failed save cannot leave an entry without its image."""
         self.glyphs = [g for g in self.glyphs if g["id"] != gid]
         self.__dict__.pop("_by_char", None)
+        self._cache.pop(gid, None)
+        self.save()
         try:
-            os.remove(self.glyph_path(gid))
-        except FileNotFoundError:
-            pass
+            _retry(lambda: os.remove(self.glyph_path(gid)), tries=10)
+        except OSError:
+            pass                       # an orphaned image file is harmless
 
     # -- lookup --------------------------------------------------------
     def chars(self):
