@@ -348,6 +348,11 @@ def uninstall():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        try:                       # a folder name the console cannot show must not stop the install
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     try:
         uninstall() if "--uninstall" in sys.argv else install()
     except KeyboardInterrupt:
