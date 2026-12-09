@@ -133,20 +133,48 @@ def no_quick_edit():
 
 def running_port():
     """The port on which a copy of the app is answering, or None.  The app takes
-    the first port it can from 5000 upwards, so only busy ports are asked."""
+    the first port it can from 5000 upwards, so the search ends at the first
+    free port; a copy that is somewhere else has written its port down in its
+    data folder (see _look and _note_port in app.py)."""
     first = int(os.environ.get("HW_PORT", "5000"))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for port in range(first, first + 30):
+
+    def answers(port):
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
         except OSError:
-            return None
+            return None                                         # nothing listens there
         try:
             with opener.open(f"http://127.0.0.1:{port}/api/meta", timeout=3) as res:
-                if "palette" in json.load(res):
-                    return port
+                return "palette" in json.load(res)
         except Exception:
-            pass                                                # another program has this port
+            return False                                        # another program has this port
+
+    folders = [os.environ.get("HW_DATA"), os.path.join(install_dir(), "data"), os.path.join(SOURCE, "data")]
+    for folder in filter(None, folders):
+        try:
+            with open(os.path.join(folder, "port.txt"), encoding="ascii") as fh:
+                noted = int(fh.read().strip())
+        except (OSError, ValueError):
+            continue
+        if 0 < noted < 65536 and answers(noted):
+            return noted
+    for port in range(first, first + 30):
+        try:
+            with socket.socket() as probe:
+                if not WINDOWS:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind(("127.0.0.1", port))
+            free = True
+        except PermissionError:
+            continue                                            # kept back by Windows: nobody has it
+        except OSError:
+            free = False
+        found = answers(port)
+        if found:
+            return port
+        if found is None and free:
+            return None                                         # a running copy would have taken it
     return None
 
 
@@ -202,7 +230,10 @@ def run_quiet(cmd, dots=False):
     printed every few seconds, so that a long step does not look stuck."""
     try:
         with tempfile.TemporaryFile() as out:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+            # The answer is read back as UTF-8, so the program is told to write it that way
+            # (a Python writing to a file would otherwise use the PC's own code page).
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, PYTHONIOENCODING="utf-8"))
             waited = 0
             while True:
                 try:
@@ -220,11 +251,24 @@ def run_quiet(cmd, dots=False):
         return False, str(err)
 
 
+def made_by_store_python(env):
+    """True if the environment hangs on Python from the Microsoft Store."""
+    try:
+        with open(os.path.join(env, "pyvenv.cfg"), encoding="utf-8", errors="replace") as fh:
+            return any(line.split("=")[0].strip().lower() == "home" and "\\windowsapps\\" in line.lower() + "\\"
+                       for line in fh)
+    except OSError:
+        return False
+
+
 def make_environment(root):
     python, env = venv_python(root), os.path.join(root, ".venv")
     # "-m pip" is what the next step needs: an environment whose creation was interrupted has a
     # python.exe that starts but no (or half a) pip, and would otherwise never be repaired.
-    if not (os.path.exists(python) and run_quiet([python, "-m", "pip", "--version"])[0]):
+    usable = os.path.exists(python) and run_quiet([python, "-m", "pip", "--version"])[0]
+    if usable and made_by_store_python(env) and not store_python():
+        usable = False                                          # Python was changed: move the app to the new one
+    if not usable:
         if os.path.isdir(env):
             say("The app's Python environment is incomplete or out of date; rebuilding it.")
             shutil.rmtree(env, ignore_errors=True)
@@ -570,6 +614,13 @@ def install():
 
 def uninstall():
     root = install_dir()
+    before = registered_dir()
+    if before and not os.environ.get("HW_INSTALL_DIR") and os.path.normcase(before) != os.path.normcase(root):
+        # Only with Python from the Microsoft Store and an install under AppData (see install_dir).
+        fail(f"The app is installed in\n  {before}\n"
+             "where this Python (the one from the Microsoft Store) cannot remove it.\n"
+             "Install Python from https://www.python.org/downloads/ and run this file again,\n"
+             f"or delete that folder and the \"{NAME}\" icon yourself.")
     say(f"Removing {NAME}")
     say(f"from {root}")
     say()

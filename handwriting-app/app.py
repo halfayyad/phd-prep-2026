@@ -34,6 +34,7 @@ from hwlib.template import build_template_pdf
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("HW_DATA", os.path.join(HERE, "data"))
 PROFILES = os.path.join(DATA, "profiles")
+PORT_NOTE = os.path.join(DATA, "port.txt")      # written by a copy that is not on the usual port
 
 # On Windows the registry can map these extensions to types browsers reject.
 mimetypes.add_type("text/css", ".css")
@@ -51,6 +52,7 @@ MAX_SESSIONS = 8
 _pages = {"open": 0, "ever": False, "last_closed": time.monotonic(), "goodbye": None}
 _pages_lock = threading.Lock()
 _started = time.monotonic()
+_quitting = threading.Event()                   # set by /api/quit: open pages are told before the app ends
 
 
 def _profile(name, must_exist=True):
@@ -102,9 +104,11 @@ def alive():
             _pages["open"] += 1
             _pages["ever"] = True
         try:
-            while True:
+            while not _quitting.is_set():
                 yield ": still here\n\n"
-                time.sleep(2)
+                _quitting.wait(2)
+            # See app.js: the page closes itself instead of waiting for the next copy.
+            yield "event: quit\ndata: -\n\n"
         finally:
             with _pages_lock:
                 _pages["open"] -= 1
@@ -132,7 +136,8 @@ def quit_app():
     def stop():
         print("Asked to stop; stopping.", flush=True)
         os._exit(0)
-    threading.Timer(0.3, stop).start()
+    _quitting.set()
+    threading.Timer(1.0, stop).start()
     return jsonify(ok=True)
 
 
@@ -321,31 +326,75 @@ def _this_app(host, port):
         return None
 
 
-def _running_copy(host, port):
-    """(port, what it says about itself) of a copy of the app that is already
-    running, or None.  A copy takes the first port it can from ``port``
-    upwards, so only busy ports are asked."""
-    for candidate in range(port, port + 30):
-        if not _listening(host, candidate):
-            return None
-        info = _this_app(host, candidate)
-        if info:
-            return candidate, info
-    return None
-
-
-def _can_listen(host, port):
-    """False if the system will not let this program listen on the port although
-    nothing answers there.  (Windows keeps ranges of ports for Hyper-V, WSL and
-    Docker, and another program may hold a port without listening on it yet.)"""
+def _port_state(host, port):
+    """Whether this program could listen on the port: "free", "taken" (another
+    program holds it) or "kept" (the system refuses it to everyone: Windows keeps
+    ranges of ports back for Hyper-V, WSL and Docker)."""
     try:
         with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
             if os.name != "nt":
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)     # as the web server does
             probe.bind((host, port))
-        return True
+        return "free"
+    except PermissionError:
+        return "kept"
     except OSError:
-        return False
+        return "taken"
+
+
+def _noted_port():
+    """The port a copy wrote down because it could not have the usual one, or None."""
+    try:
+        with open(PORT_NOTE, encoding="ascii") as fh:
+            port = int(fh.read().strip())
+        return port if 0 < port < 65536 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _note_port(port, first):
+    """Write down where this copy is, so that a later start and the installer find
+    it even if the ports before it are free again by then."""
+    try:
+        if port == first:
+            os.remove(PORT_NOTE)
+        else:
+            with open(PORT_NOTE, "w", encoding="ascii") as fh:
+                fh.write(str(port))
+    except OSError:
+        pass
+
+
+def _look(host, local, first, refused=()):
+    """Look for a copy of the app that is already running and for a port to use.
+
+    Returns ((port, what the copy says about itself) or None, a free port or
+    None, the ports that are held by a program that does not answer).
+
+    A copy takes the first port it can from ``first`` upwards, so the search
+    ends at the first free port.  Each port is tried before it is asked: a port
+    that another start took a moment ago is then found to be taken, instead of
+    being passed over for the next one (asking a port where nothing answers
+    takes half a second on Windows, long enough for that to happen)."""
+    noted = _noted_port()
+    if noted is not None and _listening(local, noted):
+        info = _this_app(local, noted)
+        if info:
+            return (noted, info), None, []
+    silent = []
+    for port in range(first, first + 30):
+        state = "taken" if port in refused else _port_state(host, port)
+        if state == "kept":
+            continue                        # no program can have it, a copy of the app included
+        if _listening(local, port):
+            info = _this_app(local, port)
+            if info:
+                return (port, info), None, silent
+        elif state == "free":
+            return None, port, silent
+        else:
+            silent.append(port)
+    return None, None, silent
 
 
 def _any_port(host):
@@ -495,9 +544,9 @@ def main():
         # complaint; without it the second is refused, as everywhere else.
         werkzeug.serving.BaseWSGIServer.allow_reuse_address = False
 
-    server, refused = None, set()
+    server, refused, stopped = None, set(), 0
     while server is None:
-        running = _running_copy(local, first)
+        running, port, silent = _look(host, local, first, refused)
         if running and (refused or (want_browser and running[1].get("uptime", 99) < 12)):
             # It was started a moment before this one (the icon was clicked twice,
             # say): its own window is on its way, so a second one is not opened.
@@ -507,9 +556,12 @@ def main():
             print(f"The app is already running at http://{local}:{running[0]}/")
             if not want_browser or _show_running(local, running[0], own_window):
                 return
+            stopped += 1
+            if stopped > 3:
+                sys.exit("A copy of the app is running but does not answer.\n"
+                         "Restarting the computer clears this.")
             print("It has just stopped (its window was closed); starting it again.")
-        port = next((p for p in range(first, first + 30)
-                     if p not in refused and not _listening(local, p) and _can_listen(host, p)), None)
+            continue
         if port is None and len(refused) < 40:
             port = _any_port(host)
         if port is None:
@@ -521,7 +573,20 @@ def main():
         except (SystemExit, OSError):       # werkzeug reports a refused port by exiting
             refused.add(port)
             time.sleep(0.5)
+            continue
+        if silent:
+            # A port before this one was held by a program that did not answer.  If
+            # that was another start of the app, caught between taking its port and
+            # listening on it, it answers by now and this start gives way to it.
+            time.sleep(0.5)
+            for earlier in silent:
+                info = _this_app(local, earlier) if _listening(local, earlier) else None
+                if info and info.get("uptime", 99) < 12:
+                    server.server_close()
+                    print("The app is just starting already; leaving the window to that start.")
+                    return
 
+    _note_port(port, first)
     if port != first:
         print(f"Port {first} cannot be used (another program has it, or Windows keeps it for itself), "
               f"so the app is using port {port}.")

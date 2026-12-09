@@ -42,7 +42,7 @@ If something gets in the way:
 - **Windows blocks the file with no "Run anyway" button** (Smart App Control): delete the extracted folder, right-click the downloaded ZIP, choose **Properties**, tick **Unblock**, press **OK**, then extract it again. If Windows still refuses, the app cannot run on that computer while Smart App Control is on.
 - **The black window seems stuck during setup** and its title starts with "Select": you clicked inside it, which pauses it. Press **Esc** in that window.
 - **"DLL load failed"**: install the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) and run the installer again.
-- **The icon does nothing, or the app closes by itself**: the reason is written to `app.log` in `%LOCALAPPDATA%\HandwritingApp\data` (paste that into File Explorer's address bar).
+- **The icon does nothing, or the app closes by itself**: the reason is written to `app.log` in the `data` folder of the installed app: `%LOCALAPPDATA%\HandwritingApp\data`, or `%USERPROFILE%\HandwritingApp\data` if Python came from the Microsoft Store (paste that into File Explorer's address bar).
 - **The icon stopped working after Python was updated or removed**: run `install_windows` again. It rebuilds what the app needs and keeps your profiles.
 
 To run it by hand instead, in a Command Prompt opened in the `handwriting-app` folder:

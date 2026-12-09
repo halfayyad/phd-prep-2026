@@ -236,6 +236,14 @@ if (window.EventSource) {
   const link = new EventSource("/api/alive");
   link.onopen = () => { failures = 0; $("stopped").hidden = true; };
   link.onerror = () => { failures += 1; if (failures >= 2) $("stopped").hidden = false; };
+  // The installer closed the app to update or remove it. This page must not come back
+  // to life on the copy that is started afterwards, nor ask for the app to be started now.
+  link.addEventListener("quit", () => {
+    link.close();
+    $("stopped").textContent = "The app was closed to be updated or removed. You can close this window.";
+    $("stopped").hidden = false;
+    window.close();
+  });
 }
 
 /* ---------- start ---------- */
