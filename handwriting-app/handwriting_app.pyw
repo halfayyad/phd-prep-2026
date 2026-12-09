@@ -29,6 +29,16 @@ def _log_file():
 
 
 def run():
+    own = os.path.join(ROOT, ".venv", "Scripts", "pythonw.exe")
+    if os.name == "nt" and sys.prefix == sys.base_prefix and os.path.isfile(own):
+        # Started by a double-click on this file: Windows then uses the PC's general
+        # Python, which does not have the app's libraries.  Hand over to the app's own.
+        import subprocess
+        try:
+            subprocess.Popen([own, os.path.abspath(__file__)], cwd=ROOT)
+            return
+        except OSError:
+            pass
     log_path = None
     try:
         os.chdir(ROOT)
@@ -40,7 +50,8 @@ def run():
         app.main()
     except SystemExit as stop:
         if stop.code not in (None, 0):
-            _tell(str(stop.code))
+            _tell(stop.code if isinstance(stop.code, str) else
+                  "The app could not start.\n\nThe reason is at the end of this file:\n" + str(log_path))
         raise
     except ModuleNotFoundError as err:
         _tell(f"A part the app needs is missing ({err.name}).\n\n"

@@ -228,6 +228,9 @@ $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
 /* ---------- connection to the app ---------- */
 // The page holds one stream open for as long as it is open. The app uses it to
 // stop when its window is closed, and the page uses it to say so if the app stops first.
+// A page that is closed or reloaded says goodbye, so the app can tell a closed window
+// from a connection that merely broke (the PC went to sleep, say).
+window.addEventListener("pagehide", () => { navigator.sendBeacon("/api/goodbye"); });
 if (window.EventSource) {
   let failures = 0;
   const link = new EventSource("/api/alive");

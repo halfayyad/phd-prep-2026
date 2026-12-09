@@ -16,12 +16,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 import webbrowser
 from collections import OrderedDict
 
 import cv2
+import werkzeug.serving
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
 from hwlib import __version__, extract, render
@@ -45,9 +47,10 @@ app.config["MAX_CONTENT_LENGTH"] = 80 * 1024 * 1024
 _sessions = OrderedDict()
 MAX_SESSIONS = 8
 
-# Pages that currently have the app open (see /api/alive).
-_pages = {"open": 0, "ever": False, "last_closed": time.monotonic()}
+# Pages that currently have the app open (see /api/alive and _stop_when_closed).
+_pages = {"open": 0, "ever": False, "last_closed": time.monotonic(), "goodbye": None}
 _pages_lock = threading.Lock()
+_started = time.monotonic()
 
 
 def _profile(name, must_exist=True):
@@ -110,6 +113,29 @@ def alive():
                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
+@app.post("/api/goodbye")
+def goodbye():
+    """Sent by a page as it is closed or reloaded (see app.js)."""
+    with _pages_lock:
+        _pages["goodbye"] = time.monotonic()
+    return "", 204
+
+
+@app.post("/api/quit")
+def quit_app():
+    """Stop the app.  The installer asks for this before it updates or removes
+    the program.  Only a program on this computer can ask, and a web page cannot:
+    browsers do not let pages of other sites send the extra header."""
+    if request.remote_addr not in ("127.0.0.1", "::1") or request.headers.get("X-Handwriting-App") != "quit":
+        abort(403)
+
+    def stop():
+        print("Asked to stop; stopping.", flush=True)
+        os._exit(0)
+    threading.Timer(0.3, stop).start()
+    return jsonify(ok=True)
+
+
 @app.get("/api/template.pdf")
 def template_pdf():
     return Response(build_template_pdf(), mimetype="application/pdf",
@@ -119,7 +145,8 @@ def template_pdf():
 @app.get("/api/meta")
 def meta():
     return jsonify(palette=list(PALETTE), inks=list(render.INKS),
-                   papers=["white", "cream", "lined", "grid"], version=__version__)
+                   papers=["white", "cream", "lined", "grid"], version=__version__,
+                   uptime=round(time.monotonic() - _started, 1))
 
 
 @app.get("/api/profiles")
@@ -282,14 +309,53 @@ def _listening(host, port):
         return False
 
 
-def _is_this_app(host, port):
-    """True if the program answering on host:port is another copy of this app."""
+def _this_app(host, port):
+    """What /api/meta says if the program answering on host:port is another
+    copy of this app; otherwise None."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"http://{host}:{port}/api/meta", timeout=3) as res:
-            return "palette" in json.load(res)
+            info = json.load(res)
+        return info if "palette" in info else None
     except Exception:
+        return None
+
+
+def _running_copy(host, port):
+    """(port, what it says about itself) of a copy of the app that is already
+    running, or None.  A copy takes the first port it can from ``port``
+    upwards, so only busy ports are asked."""
+    for candidate in range(port, port + 30):
+        if not _listening(host, candidate):
+            return None
+        info = _this_app(host, candidate)
+        if info:
+            return candidate, info
+    return None
+
+
+def _can_listen(host, port):
+    """False if the system will not let this program listen on the port although
+    nothing answers there.  (Windows keeps ranges of ports for Hyper-V, WSL and
+    Docker, and another program may hold a port without listening on it yet.)"""
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
+            if os.name != "nt":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)     # as the web server does
+            probe.bind((host, port))
+        return True
+    except OSError:
         return False
+
+
+def _any_port(host):
+    """A port the system picks itself, for when a whole block of ports is kept back."""
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
+            probe.bind((host, 0))
+            return probe.getsockname()[1]
+    except OSError:
+        return None
 
 
 def _app_browser():
@@ -331,6 +397,27 @@ def _show(url, own_window):
     webbrowser.open(url)
 
 
+def _show_running(host, port, own_window):
+    """Show the copy of the app that is already running.  False if it has stopped.
+
+    That copy stops a few seconds after its last window is closed, so it is
+    first held open the way a page holds it, until the new window has had time
+    to connect: otherwise an icon clicked just after the window was closed
+    would open a window onto a program that is about to end."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        held = opener.open(f"http://{host}:{port}/api/alive", timeout=5)
+    except urllib.error.HTTPError:
+        held = None                         # an older version: it does not stop by itself
+    except Exception:
+        return False
+    _show(f"http://{host}:{port}/", own_window)
+    if held is not None:
+        time.sleep(20)
+        held.close()
+    return True
+
+
 def _open_when_ready(host, port, own_window):
     """Show the app as soon as the server answers."""
     for _ in range(150):
@@ -340,18 +427,33 @@ def _open_when_ready(host, port, own_window):
         time.sleep(0.2)
 
 
-def _stop_when_closed(grace=8.0, never_opened=300.0):
+def _stop_when_closed(grace=8, lost=120, never_opened=300):
     """--app mode: end the program once its window has been closed.
 
-    ``grace`` covers page reloads; ``never_opened`` ends a copy whose window
-    failed to appear, so it does not linger unseen."""
-    started = time.monotonic()
+    A page says goodbye as it closes (see app.js); the program then ends after
+    ``grace`` seconds, which is long enough for a page that was only reloaded
+    to come back.  A connection that just breaks is not a closed window:
+    browsers cut every connection when the PC goes to sleep and reconnect once
+    it is awake again.  The page then gets ``lost`` seconds to come back.
+    ``never_opened`` ends a copy whose window failed to appear, so it does not
+    linger unseen.
+
+    Seconds are counted one per turn of the loop instead of being read from a
+    clock, so that time the PC spends asleep does not count."""
+    idle = 0
     while True:
         time.sleep(1)
         with _pages_lock:
-            opened, ever, closed = _pages["open"], _pages["ever"], _pages["last_closed"]
-        now = time.monotonic()
-        if opened == 0 and ((ever and now - closed > grace) or (not ever and now - started > never_opened)):
+            opened, ever = _pages["open"], _pages["ever"]
+            closed, goodbye = _pages["last_closed"], _pages["goodbye"]
+        if opened:
+            idle = 0
+            continue
+        idle += 1
+        # The goodbye comes just before the connection is seen to close; an older one
+        # belongs to an earlier reload.
+        said_goodbye = goodbye is not None and goodbye > closed - 8
+        if idle > (never_opened if not ever else grace if said_goodbye else lost):
             print("Window closed; stopping." if ever else "No window opened; stopping.", flush=True)
             os._exit(0)
 
@@ -384,24 +486,45 @@ def main():
     _console_no_quick_edit()
     os.makedirs(PROFILES, exist_ok=True)
     host = os.environ.get("HW_HOST", "127.0.0.1")
-    port = int(os.environ.get("HW_PORT", "5000"))
+    first = int(os.environ.get("HW_PORT", "5000"))
     local = "127.0.0.1" if host in ("0.0.0.0", "") else host
     own_window = "--app" in sys.argv[1:]
     want_browser = own_window or "--open" in sys.argv[1:]
+    if os.name == "nt":
+        # With this option Windows lets two programs listen on one port without
+        # complaint; without it the second is refused, as everywhere else.
+        werkzeug.serving.BaseWSGIServer.allow_reuse_address = False
 
-    # Windows lets two programs listen on one port without complaint, so check first.
-    if _listening(local, port):
-        if _is_this_app(local, port):
-            print(f"The app is already running at http://{local}:{port}/")
-            if want_browser:
-                _show(f"http://{local}:{port}/", own_window)
+    server, refused = None, set()
+    while server is None:
+        running = _running_copy(local, first)
+        if running and (refused or (want_browser and running[1].get("uptime", 99) < 12)):
+            # It was started a moment before this one (the icon was clicked twice,
+            # say): its own window is on its way, so a second one is not opened.
+            print("The app is just starting already; leaving the window to that start.")
             return
-        busy = port
-        port = next((p for p in range(port + 1, port + 30) if not _listening(local, p)), None)
+        if running:
+            print(f"The app is already running at http://{local}:{running[0]}/")
+            if not want_browser or _show_running(local, running[0], own_window):
+                return
+            print("It has just stopped (its window was closed); starting it again.")
+        port = next((p for p in range(first, first + 30)
+                     if p not in refused and not _listening(local, p) and _can_listen(host, p)), None)
+        if port is None and len(refused) < 40:
+            port = _any_port(host)
         if port is None:
-            sys.exit(f"Port {busy} and the ports after it are in use. Set HW_PORT to a free port.")
-        print(f"Port {busy} is used by another program, so the app is using port {port}.")
+            sys.exit(f"The app could not open a port to work on (it tried {first} and the ports after it).\n"
+                     "Restarting the computer usually clears this.")
+        try:
+            # Request handling is threaded: a long conversion must not block the page.
+            server = werkzeug.serving.make_server(host, port, app, threaded=True)
+        except (SystemExit, OSError):       # werkzeug reports a refused port by exiting
+            refused.add(port)
+            time.sleep(0.5)
 
+    if port != first:
+        print(f"Port {first} cannot be used (another program has it, or Windows keeps it for itself), "
+              f"so the app is using port {port}.")
     print(f"LaTeX to Handwriting {__version__} is running at http://{local}:{port}/")
     if own_window:
         threading.Thread(target=_stop_when_closed, daemon=True).start()
@@ -411,7 +534,7 @@ def main():
         threading.Thread(target=_open_when_ready, args=(local, port, own_window), daemon=True).start()
     # Requests are not logged: errors still are.
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
-    app.run(host=host, port=port, debug=False, threaded=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":

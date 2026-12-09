@@ -19,21 +19,22 @@ python app.py --open     # opens http://127.0.0.1:5000 in your browser
 
 ### Windows
 
-1. **Install Python** (3.11 or newer) from [python.org/downloads](https://www.python.org/downloads/).
+1. **Install Python** (3.11 or newer) from [python.org/downloads](https://www.python.org/downloads/). Prefer it to the "Python 3.x" app in the Microsoft Store, which the installer supports less well.
    - If you get the *Python install manager*: click **Install**, accept the suggested answers to its questions, and let it install Python.
    - If you use the older *Windows installer*: tick **Add python.exe to PATH**, then choose **Install Now**.
 2. **Download this project as a ZIP.** On the project's GitHub page, check that the file list shows a `handwriting-app` folder (if it does not, pick the other branch from the branch button above the file list), then choose **Code > Download ZIP**.
 3. **Extract the ZIP**: right-click it and choose **Extract All**. Do not run the app from inside the ZIP. Leave the extracted folder in Downloads, or move it somewhere with a short path on this computer (not a network drive).
 4. Open the extracted folder, then the folder with the same name inside it, then `handwriting-app`, and double-click **install_windows** (its type is shown as *Windows Batch File*).
 
-The installer copies the app into its own folder (`%LOCALAPPDATA%\HandwritingApp`), downloads the libraries it needs (several minutes, internet required), puts a **LaTeX to Handwriting** icon on the desktop and in the Start menu, and starts the app. No administrator rights are needed. Afterwards the ZIP and the extracted folder can be deleted.
+The installer copies the app into its own folder (`%LOCALAPPDATA%\HandwritingApp`; with Python from the Microsoft Store, `HandwritingApp` in your user folder), downloads the libraries it needs (several minutes, internet required), puts a **LaTeX to Handwriting** icon on the desktop and in the Start menu, and starts the app. No administrator rights are needed. It prints the folder it installs into. Your handwriting profiles and the log are then kept in the `data` folder there, and the ZIP and the extracted folder can be deleted (if you used `run_windows` before, first check that your profiles show up in the installed app).
 
 - **Start** the app with its desktop icon. It opens in a window of its own (drawn by Microsoft Edge or Chrome).
-- **Stop** it by closing that window.
-- **Update** it by downloading a newer ZIP and running `install_windows` again. Your handwriting profiles are kept.
-- **Remove** it from Windows' *Settings > Apps > Installed apps*, or by running `uninstall_windows` from the downloaded folder. You are asked whether to keep your handwriting profiles.
+- **Stop** it by closing that window. The program ends a few seconds later.
+- **Keep it on the taskbar** by right-clicking the desktop icon (on Windows 11, choose **Show more options** first) and picking **Pin to taskbar**. Pinning the open window instead pins the browser, not the app.
+- **Update** it by downloading a newer ZIP and running `install_windows` again. An open copy is closed first; your handwriting profiles are kept.
+- **Remove** it from Windows' *Settings > Apps > Installed apps* (Windows 10: *Apps & features*), or by running `uninstall_windows` from the downloaded folder. You are asked whether to keep your handwriting profiles.
 
-To try the app without installing it, double-click **run_windows** instead: it runs from the extracted folder, in your browser, with a black window that shows what it is doing. Profiles made that way are brought over if you install later.
+To try the app without installing it, double-click **run_windows** instead: it runs from the extracted folder, in your browser, with a black window that shows what it is doing. Profiles made that way are copied into the installed app when you install later, as long as that older folder is still on the computer near the new one (both in Downloads, for example); the installer names the profiles it brought over. If one is missing, copy its folder from the old `handwriting-app\data\profiles` into `data\profiles` in the installed app's folder.
 
 If something gets in the way:
 
@@ -42,6 +43,7 @@ If something gets in the way:
 - **The black window seems stuck during setup** and its title starts with "Select": you clicked inside it, which pauses it. Press **Esc** in that window.
 - **"DLL load failed"**: install the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) and run the installer again.
 - **The icon does nothing, or the app closes by itself**: the reason is written to `app.log` in `%LOCALAPPDATA%\HandwritingApp\data` (paste that into File Explorer's address bar).
+- **The icon stopped working after Python was updated or removed**: run `install_windows` again. It rebuilds what the app needs and keeps your profiles.
 
 To run it by hand instead, in a Command Prompt opened in the `handwriting-app` folder:
 
@@ -55,7 +57,7 @@ py -m venv .venv
 
 Install [Tesseract](https://github.com/tesseract-ocr/tesseract) (`apt install tesseract-ocr`, `brew install tesseract`, or the [Windows installer](https://github.com/UB-Mannheim/tesseract/wiki)) to get pre-filled guesses when labelling a free-form sample. On Windows the app finds it in its default install folder. The app works without it.
 
-Everything runs on your machine; nothing is uploaded anywhere. Profiles are stored in `handwriting-app/data/` (git-ignored). Set `HW_PORT`, `HW_HOST` or `HW_DATA` to change the port, bind address or storage folder.
+Everything runs on your machine; nothing is uploaded anywhere. Profiles are stored in `handwriting-app/data/` (git-ignored); the installed Windows app keeps them in the `data` folder of its own folder. Set `HW_PORT`, `HW_HOST` or `HW_DATA` to change the port, bind address or storage folder.
 
 ## Giving it your handwriting
 
@@ -88,7 +90,7 @@ Output pages are images (150 to 300 dpi), so the text in the result is not selec
 python tools/make_demo.py demo/
 ```
 
-On Windows, from the `handwriting-app` folder after the first run: `.venv\Scripts\python tools\make_demo.py demo`
+On Windows, in the extracted `handwriting-app` folder after `run_windows` has been run once: `.venv\Scripts\python tools\make_demo.py demo`
 
 writes simulated phone photos of a filled-in template and a free-form sample that you can upload to try the app.
 
