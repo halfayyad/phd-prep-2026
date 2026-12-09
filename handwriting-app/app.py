@@ -2,6 +2,8 @@
 
 Run:  python app.py          then open http://127.0.0.1:5000
       python app.py --open   also opens that page in your browser
+      python app.py --app    opens it in a window of its own and stops
+                             when that window is closed (desktop shortcut)
 """
 import json
 import logging
@@ -10,6 +12,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -21,7 +24,7 @@ from collections import OrderedDict
 import cv2
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
-from hwlib import extract, render
+from hwlib import __version__, extract, render
 from hwlib.charset import PALETTE, TEMPLATE_CHARS
 from hwlib.profile import NAME_RE, Profile, list_profiles, read_grey
 from hwlib.template import build_template_pdf
@@ -41,6 +44,10 @@ app.config["MAX_CONTENT_LENGTH"] = 80 * 1024 * 1024
 # Free-form samples waiting to be labelled: session id -> list of glyph dicts.
 _sessions = OrderedDict()
 MAX_SESSIONS = 8
+
+# Pages that currently have the app open (see /api/alive).
+_pages = {"open": 0, "ever": False, "last_closed": time.monotonic()}
+_pages_lock = threading.Lock()
 
 
 def _profile(name, must_exist=True):
@@ -77,6 +84,32 @@ def index():
     return send_from_directory(app.static_folder, "index.html")
 
 
+@app.get("/favicon.ico")
+def favicon():
+    return send_from_directory(app.static_folder, "icon.ico")
+
+
+@app.get("/api/alive")
+def alive():
+    """A stream each open page holds for as long as it is open.
+
+    In --app mode the server uses it to notice that its window was closed."""
+    def stream():
+        with _pages_lock:
+            _pages["open"] += 1
+            _pages["ever"] = True
+        try:
+            while True:
+                yield ": still here\n\n"
+                time.sleep(2)
+        finally:
+            with _pages_lock:
+                _pages["open"] -= 1
+                _pages["last_closed"] = time.monotonic()
+    return Response(stream(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
 @app.get("/api/template.pdf")
 def template_pdf():
     return Response(build_template_pdf(), mimetype="application/pdf",
@@ -86,7 +119,7 @@ def template_pdf():
 @app.get("/api/meta")
 def meta():
     return jsonify(palette=list(PALETTE), inks=list(render.INKS),
-                   papers=["white", "cream", "lined", "grid"])
+                   papers=["white", "cream", "lined", "grid"], version=__version__)
 
 
 @app.get("/api/profiles")
@@ -259,13 +292,68 @@ def _is_this_app(host, port):
         return False
 
 
-def _open_when_ready(host, port):
-    """Open the app in the default browser as soon as the server answers."""
-    for _ in range(100):
+def _app_browser():
+    """A Chromium-based browser that can show a page in a plain window of its
+    own (no tabs or address bar): Microsoft Edge, which every Windows 10/11
+    PC has, or Chrome.  HW_BROWSER overrides the choice.  None if not found."""
+    override = os.environ.get("HW_BROWSER")
+    if override:
+        return override if os.path.isfile(override) else shutil.which(override)
+    found = []
+    if os.name == "nt":
+        roots = [os.environ.get(v) for v in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+        for sub in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"):
+            found += [os.path.join(root, sub) for root in roots if root]
+    elif sys.platform == "darwin":
+        found += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+    for path in found:
+        if os.path.isfile(path):
+            return path
+    for name in ("msedge", "microsoft-edge", "google-chrome", "chrome", "chromium", "chromium-browser"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def _show(url, own_window):
+    """Open the app: in its own window when asked and possible, else a browser tab."""
+    browser = _app_browser() if own_window else None
+    if browser:
+        try:
+            subprocess.Popen([browser, f"--app={url}", "--window-size=1180,920"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True)
+            return
+        except OSError:
+            pass
+    webbrowser.open(url)
+
+
+def _open_when_ready(host, port, own_window):
+    """Show the app as soon as the server answers."""
+    for _ in range(150):
         if _listening(host, port):
-            webbrowser.open(f"http://{host}:{port}/")
+            _show(f"http://{host}:{port}/", own_window)
             return
         time.sleep(0.2)
+
+
+def _stop_when_closed(grace=8.0, never_opened=300.0):
+    """--app mode: end the program once its window has been closed.
+
+    ``grace`` covers page reloads; ``never_opened`` ends a copy whose window
+    failed to appear, so it does not linger unseen."""
+    started = time.monotonic()
+    while True:
+        time.sleep(1)
+        with _pages_lock:
+            opened, ever, closed = _pages["open"], _pages["ever"], _pages["last_closed"]
+        now = time.monotonic()
+        if opened == 0 and ((ever and now - closed > grace) or (not ever and now - started > never_opened)):
+            print("Window closed; stopping." if ever else "No window opened; stopping.", flush=True)
+            os._exit(0)
 
 
 def _console_no_quick_edit():
@@ -298,14 +386,15 @@ def main():
     host = os.environ.get("HW_HOST", "127.0.0.1")
     port = int(os.environ.get("HW_PORT", "5000"))
     local = "127.0.0.1" if host in ("0.0.0.0", "") else host
-    want_browser = "--open" in sys.argv[1:]
+    own_window = "--app" in sys.argv[1:]
+    want_browser = own_window or "--open" in sys.argv[1:]
 
     # Windows lets two programs listen on one port without complaint, so check first.
     if _listening(local, port):
         if _is_this_app(local, port):
             print(f"The app is already running at http://{local}:{port}/")
             if want_browser:
-                webbrowser.open(f"http://{local}:{port}/")
+                _show(f"http://{local}:{port}/", own_window)
             return
         busy = port
         port = next((p for p in range(port + 1, port + 30) if not _listening(local, p)), None)
@@ -313,10 +402,13 @@ def main():
             sys.exit(f"Port {busy} and the ports after it are in use. Set HW_PORT to a free port.")
         print(f"Port {busy} is used by another program, so the app is using port {port}.")
 
-    print(f"LaTeX to Handwriting is running at http://{local}:{port}/")
-    print("Keep this window open while you use it. To stop the app, close this window.")
+    print(f"LaTeX to Handwriting {__version__} is running at http://{local}:{port}/")
+    if own_window:
+        threading.Thread(target=_stop_when_closed, daemon=True).start()
+    else:
+        print("Keep this window open while you use it. To stop the app, close this window.")
     if want_browser:
-        threading.Thread(target=_open_when_ready, args=(local, port), daemon=True).start()
+        threading.Thread(target=_open_when_ready, args=(local, port, own_window), daemon=True).start()
     # Requests are not logged: errors still are.
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
     app.run(host=host, port=port, debug=False, threaded=True)

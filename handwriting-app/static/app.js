@@ -225,6 +225,16 @@ $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
   } catch (err) { status(out, err.message, true); }
 });
 
+/* ---------- connection to the app ---------- */
+// The page holds one stream open for as long as it is open. The app uses it to
+// stop when its window is closed, and the page uses it to say so if the app stops first.
+if (window.EventSource) {
+  let failures = 0;
+  const link = new EventSource("/api/alive");
+  link.onopen = () => { failures = 0; $("stopped").hidden = true; };
+  link.onerror = () => { failures += 1; if (failures >= 2) $("stopped").hidden = false; };
+}
+
 /* ---------- start ---------- */
 (async () => {
   const meta = await getJSON("/api/meta");

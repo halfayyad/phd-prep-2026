@@ -24,26 +24,32 @@ python app.py --open     # opens http://127.0.0.1:5000 in your browser
    - If you use the older *Windows installer*: tick **Add python.exe to PATH**, then choose **Install Now**.
 2. **Download this project as a ZIP.** On the project's GitHub page, check that the file list shows a `handwriting-app` folder (if it does not, pick the other branch from the branch button above the file list), then choose **Code > Download ZIP**.
 3. **Extract the ZIP**: right-click it and choose **Extract All**. Do not run the app from inside the ZIP. Leave the extracted folder in Downloads, or move it somewhere with a short path on this computer (not a network drive).
-4. Open the extracted folder, then the folder with the same name inside it, then `handwriting-app`, and double-click **run_windows** (its type is shown as *Windows Batch File*).
+4. Open the extracted folder, then the folder with the same name inside it, then `handwriting-app`, and double-click **install_windows** (its type is shown as *Windows Batch File*).
 
-The first run downloads the libraries the app needs (several minutes, internet required) into a `.venv` folder inside `handwriting-app`; nothing is installed elsewhere on the computer. Your browser then opens at `http://127.0.0.1:5000`. To use the app again later, double-click `run_windows` again. To stop it, close the black window.
+The installer copies the app into its own folder (`%LOCALAPPDATA%\HandwritingApp`), downloads the libraries it needs (several minutes, internet required), puts a **LaTeX to Handwriting** icon on the desktop and in the Start menu, and starts the app. No administrator rights are needed. Afterwards the ZIP and the extracted folder can be deleted.
+
+- **Start** the app with its desktop icon. It opens in a window of its own (drawn by Microsoft Edge or Chrome).
+- **Stop** it by closing that window.
+- **Update** it by downloading a newer ZIP and running `install_windows` again. Your handwriting profiles are kept.
+- **Remove** it from Windows' *Settings > Apps > Installed apps*, or by running `uninstall_windows` from the downloaded folder. You are asked whether to keep your handwriting profiles.
+
+To try the app without installing it, double-click **run_windows** instead: it runs from the extracted folder, in your browser, with a black window that shows what it is doing. Profiles made that way are brought over if you install later.
 
 If something gets in the way:
 
 - **"Windows protected your PC"** or a security warning appears because the file was downloaded from the internet: choose **More info > Run anyway** (or **Run**).
 - **Windows blocks the file with no "Run anyway" button** (Smart App Control): delete the extracted folder, right-click the downloaded ZIP, choose **Properties**, tick **Unblock**, press **OK**, then extract it again. If Windows still refuses, the app cannot run on that computer while Smart App Control is on.
 - **The black window seems stuck during setup** and its title starts with "Select": you clicked inside it, which pauses it. Press **Esc** in that window.
-- **"DLL load failed"**: install the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) and run `run_windows` again.
+- **"DLL load failed"**: install the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) and run the installer again.
+- **The icon does nothing, or the app closes by itself**: the reason is written to `app.log` in `%LOCALAPPDATA%\HandwritingApp\data` (paste that into File Explorer's address bar).
 
-To do the same by hand, in a Command Prompt opened in the `handwriting-app` folder:
+To run it by hand instead, in a Command Prompt opened in the `handwriting-app` folder:
 
 ```bat
 py -m venv .venv
 .venv\Scripts\python -m pip install --only-binary=:all: -r requirements.txt
 .venv\Scripts\python app.py --open
 ```
-
-To remove the app, delete the folder.
 
 ### Optional: better guesses for free-form samples
 
@@ -91,6 +97,9 @@ writes simulated phone photos of a filled-in template and a free-form sample tha
 | Path | Purpose |
 | --- | --- |
 | `app.py` | Flask server and JSON API |
+| `handwriting_app.pyw` | Windowed start (what the desktop icon runs) |
+| `install_windows.bat`, `uninstall_windows.bat`, `run_windows.bat` | Windows installer, uninstaller, and run-without-installing |
+| `tools/windows_install.py` | What the installer and uninstaller do |
 | `hwlib/template.py` | Printable template and its geometry |
 | `hwlib/extract.py` | Reads glyphs from template photos and free-form samples |
 | `hwlib/profile.py` | Stored glyphs and their metrics |
