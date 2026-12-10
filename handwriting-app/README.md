@@ -2,7 +2,7 @@
 
 A small local web app that rewrites a LaTeX-generated PDF in your own handwriting.
 
-1. Teach it your handwriting (a filled-in template sheet, or a free-form sample).
+1. Teach it your handwriting (a filled-in template sheet, or pages you have already written).
 2. Upload a PDF produced by LaTeX.
 3. Download the same pages, written by hand: text, inline and display mathematics, fractions, limits, matrices and tables keep their layout.
 
@@ -53,19 +53,17 @@ py -m venv .venv
 .venv\Scripts\python app.py --open
 ```
 
-### Optional: better guesses for free-form samples
-
-Install [Tesseract](https://github.com/tesseract-ocr/tesseract) (`apt install tesseract-ocr`, `brew install tesseract`, or the [Windows installer](https://github.com/UB-Mannheim/tesseract/wiki)) to get pre-filled guesses when labelling a free-form sample. On Windows the app finds it in its default install folder. The app works without it.
-
 Everything runs on your machine; nothing is uploaded anywhere. Profiles are stored in `handwriting-app/data/` (git-ignored); the installed Windows app keeps them in the `data` folder of its own folder. Set `HW_PORT`, `HW_HOST` or `HW_DATA` to change the port, bind address or storage folder.
 
 ## Giving it your handwriting
 
-**Template sheet (most accurate).** Download the three-page template from the app, print it at 100%, and write each character in its box, resting on the blue line. Letters and digits appear twice so the output can alternate between two versions of each. Scan or photograph the pages (the four black corner squares must be visible) and upload them in any order. Empty boxes are skipped.
+The app needs an example of each character, and it has to know which character each example is. There is one upload box for both ways of giving it that: choose your photos or scans (JPG, PNG, a PDF scan ...) and the app works out what each picture is.
 
-**Free-form sample.** Upload a photo of ordinary writing that includes words and mathematics. The app cuts it into separate characters and shows them with a box under each; you type what each one is (a symbol palette is provided for Greek and mathematical symbols). This needs characters that do not touch, so joined-up writing will not split correctly. The automatic guesses only know plain letters and digits, so check them.
+**Template sheet (easiest, best result).** Download the three-page template from the app, print it, and write each character in its box, resting on the blue line. Letters and digits appear twice so the output can alternate between two versions of each. Photograph or scan each page, flat, with the four black corner squares in the picture, and upload them in any order. Empty boxes are skipped. Without a printer, the template can be filled in on a tablet and saved as pictures or a PDF.
 
-Both methods add to the same profile, and you can remove any bad sample from the profile view.
+**Pages you have already written.** Any picture that is not the template is treated as a page of ordinary writing. The app cuts it into separate characters and shows them one page at a time with a box under each; you type what each one is (a symbol palette is provided for Greek and mathematical symbols) and leave the box empty for anything to ignore. This needs characters that do not touch, so joined-up writing will not split correctly. Once the profile has some characters, the boxes are pre-filled with guesses made from them, so each page takes less typing than the one before; check the guesses. If [Tesseract](https://github.com/tesseract-ocr/tesseract) is installed its guesses are used too, but it is not needed.
+
+Both ways add to the same profile, and you can remove any bad sample from the profile view. A picture of the template that cannot be read (a corner square cut off, say) is reported with what to change; it is not mistaken for ordinary writing.
 
 ## How the conversion works
 
@@ -92,7 +90,7 @@ python tools/make_demo.py demo/
 
 On Windows, in the extracted `handwriting-app` folder after `run_windows` has been run once: `.venv\Scripts\python tools\make_demo.py demo`
 
-writes simulated phone photos of a filled-in template and a free-form sample that you can upload to try the app.
+writes simulated phone photos of a filled-in template and a page of ordinary writing that you can upload to try the app.
 
 ## Layout
 
@@ -103,7 +101,11 @@ writes simulated phone photos of a filled-in template and a free-form sample tha
 | `install_windows.bat`, `uninstall_windows.bat`, `run_windows.bat` | Windows installer, uninstaller, and run-without-installing |
 | `tools/windows_install.py` | What the installer and uninstaller do |
 | `hwlib/template.py` | Printable template and its geometry |
-| `hwlib/extract.py` | Reads glyphs from template photos and free-form samples |
+| `hwlib/loader.py` | Opens uploaded photos, scans and PDF scans |
+| `hwlib/extract.py` | Recognises and reads photos of the template |
+| `hwlib/freeform.py` | Cuts a page of ordinary writing into characters |
+| `hwlib/suggest.py` | Guesses characters from those already in the profile |
+| `hwlib/learn.py` | Adds template pages to a profile at one common scale |
 | `hwlib/profile.py` | Stored glyphs and their metrics |
 | `hwlib/render.py` | PDF to handwritten PDF |
 | `hwlib/charset.py` | Character sets, aliases, stretch rules |

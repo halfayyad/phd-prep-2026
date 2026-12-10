@@ -5,6 +5,7 @@ Run:  python app.py          then open http://127.0.0.1:5000
       python app.py --app    opens it in a window of its own and stops
                              when that window is closed (desktop shortcut)
 """
+import functools
 import json
 import logging
 import mimetypes
@@ -23,10 +24,11 @@ import webbrowser
 from collections import OrderedDict
 
 import cv2
+import pymupdf
 import werkzeug.serving
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
-from hwlib import __version__, extract, freeform, loader, render
+from hwlib import __version__, extract, freeform, learn, loader, render, suggest
 from hwlib.charset import PALETTE, TEMPLATE_CHARS
 from hwlib.imageops import ExtractError
 from hwlib.profile import NAME_RE, Profile, list_profiles, read_grey
@@ -43,11 +45,13 @@ mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/html", ".html")
 
 app = Flask(__name__, static_folder=os.path.join(HERE, "static"), static_url_path="/static")
-app.config["MAX_CONTENT_LENGTH"] = 80 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024
 
-# Free-form samples waiting to be labelled: session id -> list of glyph dicts.
-_sessions = OrderedDict()
-MAX_SESSIONS = 8
+# Pages of ordinary handwriting waiting to be labelled: id -> {"name", "glyphs"}.
+_samples = OrderedDict()
+_samples_lock = threading.Lock()
+MAX_SAMPLES, MAX_PIECES = 300, 60000
+_profile_lock = threading.Lock()                # one change to a profile at a time
 
 # Pages that currently have the app open (see /api/alive and _stop_when_closed).
 _pages = {"open": 0, "ever": False, "last_closed": time.monotonic(), "goodbye": None}
@@ -80,9 +84,20 @@ def _summary(prof):
 
 @app.errorhandler(400)
 @app.errorhandler(404)
-@app.errorhandler(413)
 def _error(err):
     return jsonify(error=getattr(err, "description", str(err))), err.code
+
+
+@app.errorhandler(413)
+def _too_large(err):
+    return jsonify(error="This file is too large for the app (over 200 MB). "
+                         "Save it at a lower quality, or split it into smaller files."), 413
+
+
+@app.errorhandler(500)
+def _broken(err):
+    return jsonify(error="Something went wrong inside the app while it handled this. "
+                         "Please try again; if it keeps happening, the reason is in app.log."), 500
 
 
 @app.get("/")
@@ -148,6 +163,19 @@ def template_pdf():
                     headers={"Content-Disposition": "attachment; filename=handwriting-template.pdf"})
 
 
+@functools.lru_cache(maxsize=1)
+def _template_picture():
+    doc = pymupdf.open(stream=build_template_pdf(), filetype="pdf")
+    return doc[0].get_pixmap(dpi=36, alpha=False).tobytes("png")
+
+
+@app.get("/api/template.png")
+def template_png():
+    """A small picture of the template's first page, so the page can show what it looks like."""
+    return Response(_template_picture(), mimetype="image/png",
+                    headers={"Cache-Control": "private, max-age=3600"})
+
+
 @app.get("/api/meta")
 def meta():
     return jsonify(palette=list(PALETTE), inks=list(render.INKS),
@@ -197,82 +225,131 @@ def glyph_png(name, gid):
 
 @app.delete("/api/profiles/<name>/glyphs/<gid>")
 def delete_glyph(name, gid):
-    prof = _profile(name)
-    if not any(g["id"] == gid for g in prof.glyphs):
-        abort(404, "No such glyph.")
-    prof.remove(gid)
+    with _profile_lock:
+        prof = _profile(name)
+        if not any(g["id"] == gid for g in prof.glyphs):
+            abort(404, "No such glyph.")
+        prof.remove(gid)
     return jsonify(_summary(prof))
 
 
-def _uploaded_images():
-    files = request.files.getlist("files")
-    if not files:
-        abort(400, "No file uploaded.")
-    images = []
-    for f in files:
-        try:
-            images += loader.load_images(f.read(), f.filename or "")
-        except ExtractError as exc:
-            abort(400, str(exc))
-        except Exception:
-            abort(400, f"Could not read '{f.filename}'.")
-    return images
+def _sample(sid):
+    sample = _samples.get(sid)
+    if sample is None:
+        abort(404, "This page is no longer in the app's memory. Please upload it again.")
+    return sample
 
 
-@app.post("/api/profiles/<name>/template")
-def upload_template(name):
-    prof = _profile(name)
-    result = extract.add_template_glyphs(prof, _uploaded_images())
-    result["profile"] = _summary(prof)
-    return jsonify(result)
-
-
-@app.post("/api/freeform")
-def upload_freeform():
-    glyphs = []
-    for img in _uploaded_images():
-        try:
-            found = freeform.segment_freeform(img)
-        except ExtractError as exc:
-            abort(400, str(exc))
-        offset = (max(g["line"] for g in glyphs) + 1) if glyphs else 0
-        for g in found:
-            g["line"] += offset
-        glyphs += found
-    if len(glyphs) > 3000:
-        abort(400, "That sample has too many separate marks; try a cleaner, smaller sample.")
+def _keep_sample(name, glyphs):
+    """Remember a page of ordinary handwriting until it has been labelled."""
     sid = uuid.uuid4().hex
-    _sessions[sid] = glyphs
-    while len(_sessions) > MAX_SESSIONS:
-        _sessions.popitem(last=False)
-    return jsonify(session=sid, glyphs=[
-        {"index": i, "line": g["line"], "suggestion": g["suggestion"],
+    with _samples_lock:
+        _samples[sid] = {"name": name, "glyphs": glyphs}
+        while len(_samples) > MAX_SAMPLES or sum(len(v["glyphs"]) for v in _samples.values()) > MAX_PIECES:
+            if len(_samples) == 1:
+                break
+            _samples.popitem(last=False)
+    return sid
+
+
+@app.post("/api/profiles/<name>/upload")
+def upload(name):
+    """Take one uploaded file (a photo, a scan, or a PDF of scans) and work out
+    what each image in it is.
+
+    A page of the template is read into the profile at once.  Anything else is
+    treated as a page of ordinary handwriting: it is cut into pieces and kept
+    for the user to label (see the /api/samples routes)."""
+    prof = _profile(name)
+    f = request.files.get("file")
+    if f is None:
+        abort(400, "No file uploaded.")
+    filename = os.path.basename((f.filename or "").replace("\\", "/")) or "file"
+    try:
+        images = loader.load_images(f.read(), filename)
+    except ExtractError as exc:
+        return jsonify(results=[{"kind": "error", "file": filename, "message": str(exc)}], profile=_summary(prof))
+    except Exception:
+        return jsonify(results=[{"kind": "error", "file": filename,
+                                 "message": "This file could not be opened as a picture or a PDF."}],
+                       profile=_summary(prof))
+    results = []
+    for number, img in enumerate(images, start=1):
+        label = filename if len(images) == 1 else f"{filename}, page {number}"
+        what = extract.read_page(img)
+        if what[0] == "template":
+            with _profile_lock:
+                prof = _profile(name)                   # the newest state: uploads may overlap
+                added = learn.add_template_page(prof, what[2], extract.SCALE)
+            results.append({"kind": "template", "file": label, "page": what[1] + 1,
+                            "found": len(what[2]), "added": added})
+        elif what[0] == "unreadable":
+            results.append({"kind": "unreadable", "file": label, "message": what[1]})
+        else:
+            try:
+                glyphs = freeform.segment_freeform(img)
+            except ExtractError as exc:
+                results.append({"kind": "error", "file": label, "message": str(exc)})
+                continue
+            except Exception:
+                results.append({"kind": "error", "file": label, "message": "This picture could not be read."})
+                continue
+            results.append({"kind": "freeform", "file": label, "sample": _keep_sample(label, glyphs),
+                            "pieces": len(glyphs)})
+    return jsonify(results=results, profile=_summary(_profile(name)))
+
+
+@app.get("/api/samples/<sid>")
+def sample_pieces(sid):
+    """The pieces of a page of ordinary handwriting, each with a guess at what
+    it is.  The guesses use the profile as it is now, so each labelled page
+    improves the guesses for the next."""
+    sample = _sample(sid)
+    glyphs = sample["glyphs"]
+    guesses = [""] * len(glyphs)
+    name = request.args.get("profile", "")
+    if NAME_RE.match(name):
+        try:
+            guesses = suggest.suggest_from_profile(Profile(PROFILES, name), glyphs)
+        except Exception:
+            app.logger.exception("guessing failed")
+    return jsonify(name=sample["name"], glyphs=[
+        {"index": i, "line": g["line"], "suggestion": guesses[i] or g.get("suggestion", ""),
          "w": g["box"][2] - g["box"][0], "h": g["box"][3] - g["box"][1]}
         for i, g in enumerate(glyphs)])
 
 
-@app.get("/api/freeform/<sid>/<int:index>.png")
-def freeform_png(sid, index):
-    glyphs = _sessions.get(sid)
-    if glyphs is None or not 0 <= index < len(glyphs):
-        abort(404, "Sample expired; upload it again.")
+@app.get("/api/samples/<sid>/<int:index>.png")
+def sample_png(sid, index):
+    glyphs = _sample(sid)["glyphs"]
+    if not 0 <= index < len(glyphs):
+        abort(404, "No such piece.")
     return _png(glyphs[index]["mask"])
 
 
-@app.post("/api/profiles/<name>/freeform")
-def save_freeform(name):
-    prof = _profile(name)
+@app.post("/api/profiles/<name>/samples/<sid>")
+def save_sample(name, sid):
+    """Store the pieces of a page that the user has labelled."""
+    glyphs = _sample(sid)["glyphs"]
     body = request.get_json(silent=True) or {}
-    glyphs = _sessions.get(body.get("session"))
-    if glyphs is None:
-        abort(404, "Sample expired; upload it again.")
     labels = {}
     for key, value in (body.get("labels") or {}).items():
         if isinstance(value, str) and len(value.strip()) == 1 and str(key).isdigit():
             labels[int(key)] = value.strip()
-    result = freeform.add_freeform_glyphs(prof, glyphs, labels)
+    with _profile_lock:
+        prof = _profile(name)
+        result = freeform.add_freeform_glyphs(prof, glyphs, labels)
+    with _samples_lock:
+        _samples.pop(sid, None)
     result["profile"] = _summary(prof)
     return jsonify(result)
+
+
+@app.delete("/api/samples/<sid>")
+def drop_sample(sid):
+    with _samples_lock:
+        _samples.pop(sid, None)
+    return "", 204
 
 
 @app.post("/api/convert")

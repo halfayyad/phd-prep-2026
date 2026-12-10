@@ -31,45 +31,51 @@
 
 <section id="step-sample" hidden>
   <h2><span class="num">2</span> Teach it your handwriting</h2>
-  <div class="tabs" role="tablist">
-    <button role="tab" aria-selected="true" data-tab="tab-template">Template sheet <small>most accurate</small></button>
-    <button role="tab" aria-selected="false" data-tab="tab-freeform">Free-form sample</button>
+  <p>The app needs an example of each character in your handwriting, and it has to know which
+     character each example is. There are two ways to give it that. You can use both.</p>
+  <div class="ways">
+    <div class="way">
+      <h3>Fill in the template <small>easiest, best result</small></h3>
+      <img class="thumb" src="/api/template.png" width="84" alt="The template: a page of small boxes, one for each character, with a black square in each corner">
+      <ol>
+        <li><a href="/api/template.pdf">Download the template</a> (3 pages) and print it.</li>
+        <li>Write each character in its box with a dark pen, sitting on the blue line.</li>
+        <li>Photograph or scan each page, flat, with all four black corner squares in the picture.</li>
+      </ol>
+      <p class="muted">No printer? Open the template on a tablet, write in it with a pen, and save the pages as pictures or a PDF.</p>
+    </div>
+    <div class="way">
+      <h3>Use pages you have already written</h3>
+      <p>Photos or scans of your own notes. The app cuts each page into separate characters and
+         asks you what each one is, so begin with one or two pages.</p>
+      <p class="muted">Your letters must not touch each other: joined-up writing cannot be cut apart.</p>
+    </div>
   </div>
-
-  <div id="tab-template" class="tab">
-    <ol>
-      <li><a href="/api/template.pdf">Download the template</a> (3 pages) and print it at 100% scale.</li>
-      <li>Write each character in its box with a dark pen, resting on the blue line.</li>
-      <li>Scan or photograph each page and upload them here (images or a PDF scan, any order).</li>
-    </ol>
-    <div class="row">
-      <input type="file" id="template-files" accept="image/*,application/pdf" multiple>
-      <button id="template-upload">Read template pages</button>
-    </div>
-    <p id="template-status" class="muted" role="status"></p>
+  <div class="row">
+    <input type="file" id="upload-files" accept="image/*,application/pdf,.heic,.heif" multiple
+           aria-label="Photos or scans of your handwriting">
+    <button id="upload">Add these pages</button>
   </div>
+  <p class="muted">Choose your photos or scans here, whichever way you use: the app recognises template pages by itself.</p>
+  <p id="upload-status" class="muted" role="status"></p>
+  <ul id="upload-report" class="report" hidden></ul>
 
-  <div id="tab-freeform" class="tab" hidden>
-    <p>Upload a photo or scan of your writing: words, numbers and mathematics on plain paper.
-       The app cuts it into separate characters and you confirm what each one is.
-       Letters must not touch each other, so joined-up writing will not split correctly.</p>
+  <div id="labeller" hidden>
+    <h3 id="labeller-title"></h3>
+    <p>Type the character under each piece. Leave a box empty to ignore that piece
+       (a stain, a drawing, or letters that are stuck together).
+       Click a symbol to put it in the selected box.</p>
+    <p id="guess-note" class="muted" hidden>The tinted boxes are the app's guesses. Check them: a guess can be wrong,
+       above all for Greek letters and mathematical symbols.</p>
+    <div id="palette" class="palette"></div>
+    <div id="label-lines"></div>
     <div class="row">
-      <input type="file" id="freeform-files" accept="image/*,application/pdf" multiple>
-      <button id="freeform-upload">Find characters</button>
+      <button id="sample-save">Add these characters and continue</button>
+      <button id="sample-skip" class="secondary">Skip this page</button>
+      <button id="sample-stop" class="secondary">Stop: forget the pages not labelled yet</button>
+      <span id="label-count" class="muted"></span>
     </div>
-    <p id="freeform-status" class="muted" role="status"></p>
-    <div id="labeller" hidden>
-      <p>Type the character under each piece. Leave a box empty to ignore that piece.
-         Click a symbol to put it in the selected box.</p>
-      <p class="muted">The boxes are pre-filled with automatic guesses. They are often wrong,
-         and always wrong for Greek letters and mathematical symbols, so check every one.</p>
-      <div id="palette" class="palette"></div>
-      <div id="label-lines"></div>
-      <div class="row">
-        <button id="freeform-save">Add labelled characters to profile</button>
-        <span id="label-count" class="muted"></span>
-      </div>
-    </div>
+    <p id="sample-status" class="muted" role="status"></p>
   </div>
 
   <details id="glyph-details">

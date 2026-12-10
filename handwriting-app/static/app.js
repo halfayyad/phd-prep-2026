@@ -1,7 +1,6 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 let current = null;          // selected profile name
-let session = null;          // free-form labelling session id
 let lastInput = null;
 let previewUrl = null;
 
@@ -90,101 +89,212 @@ $("profile-delete").onclick = async () => {
   await loadProfiles();
 };
 
-/* ---------- tabs ---------- */
-document.querySelectorAll(".tabs button").forEach((tab) => {
-  tab.onclick = () => {
-    document.querySelectorAll(".tabs button").forEach((t) => {
-      const on = t === tab;
-      t.setAttribute("aria-selected", on);
-      $(t.dataset.tab).hidden = !on;
-    });
-  };
-});
+/* ---------- adding handwriting ---------- */
+// Every file goes to the same place. The app works out what each image is: a page of
+// the template is read at once; anything else is a page of ordinary handwriting, which
+// is cut into pieces that are labelled here, one page at a time.
+let queue = [];              // pages of ordinary handwriting still to label: {sample, file, pieces}
+let labelled = 0;            // pages dealt with since the last upload
 
-function filesForm(input) {
-  const form = new FormData();
-  for (const f of input.files) form.append("files", f);
-  return form;
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+function listed(items, limit = 6) {
+  const shown = items.slice(0, limit).join(", ");
+  return items.length > limit ? `${shown} and ${items.length - limit} more` : shown;
+}
+function andList(items) {
+  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 }
 
-/* ---------- template ---------- */
-$("template-upload").onclick = (e) => busy(e.target, "Reading…", async () => {
-  const out = $("template-status");
-  if (!$("template-files").files.length) return status(out, "Choose the scanned pages first.", true);
-  try {
-    const r = await getJSON(`/api/profiles/${current}/template`,
-                            { method: "POST", body: filesForm($("template-files")) });
-    const parts = [];
-    if (r.added) parts.push(`Added ${r.added} characters from template page${r.pages.length > 1 ? "s" : ""} ${r.pages.join(", ")}.`);
-    parts.push(...r.warnings);
-    status(out, parts.join(" ") || "No characters found.", r.added === 0);
-    await loadProfiles(current);
-  } catch (err) { status(out, err.message, true); }
+function reportLine(text, files, bad = false) {
+  const li = document.createElement("li");
+  li.textContent = text;
+  li.classList.toggle("bad", bad);
+  if (files && files.length) {
+    const small = document.createElement("span");
+    small.className = "files";
+    small.textContent = listed(files);
+    li.append(small);
+  }
+  return li;
+}
+
+function showReport(results) {
+  const lines = [];
+  const template = results.filter((r) => r.kind === "template");
+  if (template.length) {
+    const pages = [...new Set(template.map((r) => r.page))].sort((a, b) => a - b);
+    const added = template.reduce((n, r) => n + r.added, 0);
+    const found = template.reduce((n, r) => n + r.found, 0);
+    const which = `Template ${pages.length === 1 ? "page" : "pages"} ${andList(pages)}`;
+    if (!found) lines.push(reportLine(`${which}: nothing is written in the boxes yet.`, null, true));
+    else if (!added) lines.push(reportLine(`${which}: these pictures were added before, so nothing changed.`));
+    else lines.push(reportLine(`${which} read: ${plural(added, "character", "characters")} added to the profile.`));
+  }
+  const pages = results.filter((r) => r.kind === "freeform");
+  if (pages.length) {
+    lines.push(reportLine(
+      `${plural(pages.length, "picture is a page", "pictures are pages")} of ordinary writing, not the template. ` +
+      `Tell the app what the characters are, below${pages.length > 1 ? ", one page at a time" : ""}.` +
+      (!template.length && pages.length > 2
+        ? " That is a lot of typing for many pages: filling in the template (the first box above) is much quicker." : "")));
+  }
+  const grouped = new Map();          // one line per distinct problem, not one per file
+  for (const r of results) {
+    if (r.kind !== "unreadable" && r.kind !== "error") continue;
+    const key = `${r.kind}|${r.message}`;
+    if (!grouped.has(key)) grouped.set(key, { kind: r.kind, message: r.message, files: [] });
+    grouped.get(key).files.push(r.file);
+  }
+  for (const g of grouped.values()) {
+    const n = g.files.length;
+    const lead = g.kind === "unreadable"
+      ? `${plural(n, "picture shows", "pictures show")} the template but could not be read. `
+      : `${plural(n, "file", "files")} could not be used. `;
+    lines.push(reportLine(lead + g.message, g.files, true));
+  }
+  $("upload-report").replaceChildren(...lines);
+  $("upload-report").hidden = lines.length === 0;
+}
+
+$("upload").onclick = (e) => busy(e.target, "Reading…", async () => {
+  const out = $("upload-status");
+  const files = [...$("upload-files").files];
+  if (!files.length) return status(out, "Choose your photos or scans first.", true);
+  $("upload-report").hidden = true;
+  const results = [];
+  for (let i = 0; i < files.length; i++) {
+    status(out, `Reading ${files.length > 1 ? `file ${i + 1} of ${files.length}` : "the file"}: ${files[i].name}`);
+    const form = new FormData();
+    form.append("file", files[i]);
+    try {
+      const r = await getJSON(`/api/profiles/${current}/upload`, { method: "POST", body: form });
+      results.push(...r.results);
+    } catch (err) {
+      const lost = err instanceof TypeError;       // the request itself failed: the app is not answering
+      results.push({ kind: "error", file: files[i].name,
+                     message: lost ? "The app did not answer. Is it still running?" : err.message });
+      if (lost) break;
+    }
+  }
+  status(out, "");
+  $("upload-files").value = "";
+  showReport(results);
+  await loadProfiles(current);
+  // Pages still waiting from an earlier upload stay in the queue, and the page being
+  // labelled is not redrawn: what has been typed under it must not be lost.
+  const waiting = queue.length > 0;
+  if (!waiting) labelled = 0;
+  queue.push(...results.filter((r) => r.kind === "freeform"));
+  if (waiting) showSampleTitle(); else await showSample();
 });
 
-/* ---------- free-form ---------- */
 function countLabels() {
   const n = [...document.querySelectorAll("#label-lines input")].filter((i) => i.value.trim()).length;
   $("label-count").textContent = `${n} labelled`;
 }
 
-$("freeform-upload").onclick = (e) => busy(e.target, "Looking…", async () => {
-  const out = $("freeform-status");
-  if (!$("freeform-files").files.length) return status(out, "Choose an image first.", true);
-  try {
-    const r = await getJSON("/api/freeform", { method: "POST", body: filesForm($("freeform-files")) });
-    session = r.session;
-    const lines = new Map();
-    for (const g of r.glyphs) {
-      if (!lines.has(g.line)) lines.set(g.line, []);
-      lines.get(g.line).push(g);
-    }
-    $("label-lines").replaceChildren(...[...lines.values()].map((glyphs) => {
-      const row = document.createElement("div");
-      row.className = "label-line";
-      row.append(...glyphs.map((g) => {
-        const piece = document.createElement("div");
-        piece.className = "piece";
-        const box = document.createElement("div");
-        box.className = "img";
-        const img = new Image();
-        img.loading = "lazy"; img.alt = "";
-        img.src = `/api/freeform/${session}/${g.index}.png`;
-        box.append(img);
-        const input = document.createElement("input");
-        input.maxLength = 2; input.value = g.suggestion; input.placeholder = "?";
-        input.dataset.index = g.index;
-        input.setAttribute("aria-label", "Character shown above");
-        input.autocapitalize = "off"; input.autocomplete = "off"; input.spellcheck = false;
-        input.onfocus = () => { lastInput = input; input.select(); };
-        input.oninput = countLabels;
-        piece.append(box, input);
-        return piece;
-      }));
-      return row;
-    }));
-    $("labeller").hidden = false;
-    countLabels();
-    status(out, `Found ${r.glyphs.length} pieces on ${lines.size} lines. Check the guesses below.`);
-  } catch (err) { status(out, err.message, true); $("labeller").hidden = true; }
-});
+function showSampleTitle() {
+  const page = queue[0], total = labelled + queue.length;
+  $("labeller-title").textContent =
+    (total > 1 ? `Page ${labelled + 1} of ${total}: ` : "") + `${page.file} (${plural(page.pieces, "piece", "pieces")})`;
+  $("sample-save").textContent = queue.length > 1 ? "Add these characters and show the next page" : "Add these characters";
+  $("sample-skip").hidden = $("sample-stop").hidden = queue.length < 2;
+}
 
-$("freeform-save").onclick = (e) => busy(e.target, "Saving…", async () => {
-  const out = $("freeform-status");
+async function showSample() {
+  const out = $("sample-status");
+  status(out, "");
+  if (!queue.length) { $("labeller").hidden = true; $("label-lines").replaceChildren(); return; }
+  const page = queue[0];
+  let r;
+  try {
+    r = await getJSON(`/api/samples/${page.sample}?profile=${encodeURIComponent(current)}`);
+  } catch (err) {
+    queue.shift(); labelled += 1;
+    await showSample();
+    status(out, `${page.file}: ${err.message}`, true);
+    return;
+  }
+  const lines = new Map();
+  for (const g of r.glyphs) {
+    if (!lines.has(g.line)) lines.set(g.line, []);
+    lines.get(g.line).push(g);
+  }
+  let guesses = 0;
+  $("label-lines").replaceChildren(...[...lines.values()].map((glyphs) => {
+    const row = document.createElement("div");
+    row.className = "label-line";
+    row.append(...glyphs.map((g) => {
+      const piece = document.createElement("div");
+      piece.className = "piece";
+      const box = document.createElement("div");
+      box.className = "img";
+      const img = new Image();
+      img.loading = "lazy"; img.alt = "";
+      img.src = `/api/samples/${page.sample}/${g.index}.png`;
+      box.append(img);
+      const input = document.createElement("input");
+      input.maxLength = 2; input.value = g.suggestion; input.placeholder = "?";
+      input.dataset.index = g.index;
+      input.setAttribute("aria-label", "Character shown above");
+      input.autocapitalize = "off"; input.autocomplete = "off"; input.spellcheck = false;
+      if (g.suggestion) { input.classList.add("guess"); guesses += 1; }
+      input.onfocus = () => { lastInput = input; input.select(); };
+      input.oninput = (ev) => {
+        input.classList.remove("guess");
+        countLabels();
+        // One character typed: go on to the next box, so a page can be typed straight through.
+        const typed = ev.inputType && ev.inputType.startsWith("insert") && !ev.isComposing;
+        if (typed && [...input.value.trim()].length === 1) {
+          const all = [...document.querySelectorAll("#label-lines input")];
+          const next = all[all.indexOf(input) + 1];
+          if (next) next.focus();
+        }
+      };
+      piece.append(box, input);
+      return piece;
+    }));
+    return row;
+  }));
+  page.pieces = r.glyphs.length;
+  showSampleTitle();
+  $("guess-note").hidden = guesses === 0;
+  $("labeller").hidden = false;
+  countLabels();
+}
+
+async function nextSample(message) {
+  queue.shift(); labelled += 1;
+  await loadProfiles(current);
+  await showSample();
+  status($("sample-status"), message + (queue.length ? "" : " All pages are done."));
+  (queue.length ? $("labeller") : $("step-sample")).scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+$("sample-save").onclick = (e) => busy(e.target, "Saving…", async () => {
   const labels = {};
   document.querySelectorAll("#label-lines input").forEach((i) => {
     const v = i.value.trim();
     if ([...v].length === 1) labels[i.dataset.index] = v;
   });
   try {
-    const r = await getJSON(`/api/profiles/${current}/freeform`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session, labels }) });
-    status(out, `Added ${r.added} characters to the profile.`);
-    $("labeller").hidden = true;
-    await loadProfiles(current);
-  } catch (err) { status(out, err.message, true); }
+    const r = await getJSON(`/api/profiles/${current}/samples/${queue[0].sample}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ labels }) });
+    await nextSample(`Added ${plural(r.added, "character", "characters")} to the profile.`);
+  } catch (err) { status($("sample-status"), err.message, true); }
 });
+
+$("sample-skip").onclick = async () => {
+  api(`/api/samples/${queue[0].sample}`, { method: "DELETE" }).catch(() => {});
+  await nextSample("Page skipped.");
+};
+
+$("sample-stop").onclick = async () => {
+  for (const page of queue) api(`/api/samples/${page.sample}`, { method: "DELETE" }).catch(() => {});
+  queue = [];
+  await showSample();
+  status($("upload-status"), "The remaining pages were set aside. Upload them again whenever you like.");
+};
 
 /* ---------- convert ---------- */
 $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
