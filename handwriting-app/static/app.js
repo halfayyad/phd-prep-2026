@@ -135,8 +135,19 @@ function showReport(results) {
     lines.push(reportLine(
       `${plural(pages.length, "picture is a page", "pictures are pages")} of ordinary writing, not the template. ` +
       `Tell the app what the characters are, below${pages.length > 1 ? ", one page at a time" : ""}.` +
+      (pages.length > 2 ? " You need not do them all: what you have added is kept when you stop." : "") +
       (!template.length && pages.length > 2
         ? " That is a lot of typing for many pages: filling in the template (the first box above) is much quicker." : "")));
+  }
+  const typeset = results.filter((r) => r.kind === "typeset");
+  if (typeset.length) {
+    const whole = typeset.every((r) => r.whole);
+    lines.push(reportLine(
+      (whole ? `${plural(typeset.length, "file is a printed (typeset) document", "files are printed (typeset) documents")}`
+             : `${plural(typeset.length, "page is", "pages are")} printed (typeset) text`) +
+      ", not handwriting, so the app cannot learn your handwriting from " + (typeset.length > 1 ? "them" : "it") +
+      ". The document you want in your handwriting goes in step 3, further down. Here, the app needs pages you wrote by hand.",
+      typeset.map((r) => r.file), true));
   }
   const grouped = new Map();          // one line per distinct problem, not one per file
   for (const r of results) {
@@ -152,23 +163,38 @@ function showReport(results) {
       : `${plural(n, "file", "files")} could not be used. `;
     lines.push(reportLine(lead + g.message, g.files, true));
   }
+  if (unread.length) {
+    // The app can be wrong about what a picture shows; the user knows.
+    const li = document.createElement("li");
+    const button = document.createElement("button");
+    button.className = "secondary";
+    button.textContent = unread.length > 1 ? "These are not the template: they are pages of my own writing"
+                                           : "This is not the template: it is a page of my own writing";
+    button.onclick = (e) => busy(e.target, "Reading…", () => addFiles(unread, true));
+    li.append(button);
+    lines.push(li);
+  }
+  for (const r of results) if (r.kind === "note") lines.push(reportLine(r.message));
   $("upload-report").replaceChildren(...lines);
   $("upload-report").hidden = lines.length === 0;
 }
 
-$("upload").onclick = (e) => busy(e.target, "Reading…", async () => {
+let unread = [];             // files the app took for the template but could not read
+
+async function addFiles(files, ordinary = false) {
   const out = $("upload-status");
-  const files = [...$("upload-files").files];
-  if (!files.length) return status(out, "Choose your photos or scans first.", true);
   $("upload-report").hidden = true;
   const results = [];
+  const again = [];
   for (let i = 0; i < files.length; i++) {
     status(out, `Reading ${files.length > 1 ? `file ${i + 1} of ${files.length}` : "the file"}: ${files[i].name}`);
     const form = new FormData();
     form.append("file", files[i]);
+    if (ordinary) form.append("ordinary", "1");
     try {
       const r = await getJSON(`/api/profiles/${current}/upload`, { method: "POST", body: form });
       results.push(...r.results);
+      if (r.results.some((x) => x.kind === "unreadable")) again.push(files[i]);
     } catch (err) {
       const lost = err instanceof TypeError;       // the request itself failed: the app is not answering
       results.push({ kind: "error", file: files[i].name,
@@ -177,7 +203,7 @@ $("upload").onclick = (e) => busy(e.target, "Reading…", async () => {
     }
   }
   status(out, "");
-  $("upload-files").value = "";
+  unread = again;
   showReport(results);
   await loadProfiles(current);
   // Pages still waiting from an earlier upload stay in the queue, and the page being
@@ -186,6 +212,13 @@ $("upload").onclick = (e) => busy(e.target, "Reading…", async () => {
   if (!waiting) labelled = 0;
   queue.push(...results.filter((r) => r.kind === "freeform"));
   if (waiting) showSampleTitle(); else await showSample();
+}
+
+$("upload").onclick = (e) => busy(e.target, "Reading…", async () => {
+  const files = [...$("upload-files").files];
+  if (!files.length) return status($("upload-status"), "Choose your photos or scans first.", true);
+  await addFiles(files);
+  $("upload-files").value = "";
 });
 
 function countLabels() {
