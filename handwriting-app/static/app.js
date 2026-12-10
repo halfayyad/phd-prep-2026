@@ -48,6 +48,7 @@ async function showProfile() {
   $("step-sample").hidden = !has;
   $("step-convert").hidden = !has;
   $("profile-delete").hidden = !has;
+  $("profile-export").hidden = !has;
   if (!has) { status($("profile-status"), "Create a profile to begin."); return; }
   const p = await getJSON(`/api/profiles/${current}`);
   status($("profile-status"), p.glyphs
@@ -92,6 +93,27 @@ $("profile-create").onclick = async () => {
     await loadProfiles(leaveProfile() ? name : current);
   } catch (err) { status($("profile-status"), err.message, true); }
 };
+// A profile as one file: to keep a copy, or to use it on another computer.
+$("profile-export").onclick = () => {
+  const a = document.createElement("a");
+  a.href = `/api/profiles/${current}/export`;
+  a.download = `${current}-handwriting.zip`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+};
+$("profile-import").onclick = () => $("profile-import-file").click();
+$("profile-import-file").onchange = (e) => busy($("profile-import"), "Loading…", async () => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    const p = await getJSON("/api/profiles/import", { method: "POST", body: form });
+    await loadProfiles(leaveProfile() ? p.name : current);
+  } catch (err) { status($("profile-status"), err.message, true); }
+});
 $("profile-delete").onclick = async () => {
   if (!confirm(`Delete the profile "${current}" and all its handwriting samples?` +
                (queue.length ? " The pages waiting to be labelled are set aside too." : ""))) return;
@@ -221,7 +243,7 @@ async function addFiles(files, ordinary = false) {
   if (uploading) return;
   uploading = true;
   const out = $("upload-status");
-  const locked = [$("upload"), $("profile-select"), $("profile-create"), $("profile-delete")];
+  const locked = [$("upload"), $("profile-select"), $("profile-create"), $("profile-delete"), $("profile-import")];
   const was = locked.map((el) => el.disabled);
   locked.forEach((el) => { el.disabled = true; });    // the pages are read into the profile chosen now
   $("upload-report").hidden = true;

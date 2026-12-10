@@ -4,11 +4,15 @@ Every glyph is an 8-bit ink mask (255 = ink) plus metrics in *em* units
 relative to the baseline, normalised so the writer's x-height is 0.431 em
 (the x-height of Computer Modern), which lets a glyph be drawn at any font size.
 """
+import io
 import json
+import math
 import os
 import re
+import shutil
 import time
 import uuid
+import zipfile
 
 import cv2
 import numpy as np
@@ -170,3 +174,108 @@ def list_profiles(root):
         if NAME_RE.match(name) and os.path.exists(os.path.join(root, name, "glyphs.json")):
             out.append(Profile(root, name))
     return out
+
+
+# -- a profile as one file -------------------------------------------------
+
+MAX_IMPORT_GLYPHS = 20000
+MAX_IMPORT_GLYPH_BYTES = 4 * 1024 * 1024
+_NOT_A_PROFILE = ("This file is not a handwriting profile. Choose a file that was saved with "
+                  "\"Save this profile to a file\" (its name ends in .zip).")
+
+
+def export_profile(profile):
+    """The profile as the bytes of a ZIP file: glyphs.json and the glyph pictures."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        kept = []
+        for g in profile.glyphs:
+            try:
+                with open(profile.glyph_path(g["id"]), "rb") as fh:
+                    z.writestr(f"glyphs/{g['id']}.png", fh.read())
+                kept.append(g)
+            except (OSError, ValueError, KeyError):
+                pass                                   # a glyph without its picture is of no use
+        z.writestr("glyphs.json", json.dumps({"format": 1, "name": profile.name, "glyphs": kept},
+                                             ensure_ascii=False))
+    return buf.getvalue()
+
+
+def _clean_glyph(g):
+    """A glyph record from a file somebody gave us, reduced to what the app
+    uses; None when it is not usable."""
+    if not isinstance(g, dict):
+        return None
+    gid, char = g.get("id"), g.get("char")
+    if not (isinstance(gid, str) and re.fullmatch(r"[0-9a-f]{12}", gid)):
+        return None
+    if not (isinstance(char, str) and len(char) == 1 and char.isprintable() and not char.isspace()):
+        return None
+    out = {"id": gid, "char": char, "source": g.get("source") if g.get("source") in ("template", "freeform") else "freeform"}
+    for key, low, high in (("asc", -3.0, 6.0), ("desc", -3.0, 6.0), ("w", 0.005, 12.0), ("stroke", 0.0, 3.0)):
+        v = g.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not low <= v <= high:
+            return None
+        out[key] = float(v)
+    if out["asc"] + out["desc"] <= 0.005:
+        return None
+    for key in ("ppt", "hpx"):                          # template glyphs: see learn.py
+        v = g.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 < v < 1e5:
+            out[key] = float(v)
+    return out
+
+
+def import_profile(root, data, name):
+    """Create the profile ``name`` under ``root`` from a file made by
+    export_profile.  Raises ValueError, worded for the user, when the file
+    cannot be used or the profile exists already."""
+    prof = Profile(root, name)
+    if prof.exists():
+        raise ValueError(f"A profile called \"{name}\" exists already.")
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        metas = [n for n in z.namelist() if n == "glyphs.json" or n.endswith("/glyphs.json")]
+    except Exception:
+        raise ValueError(_NOT_A_PROFILE) from None
+    if not metas:
+        raise ValueError(_NOT_A_PROFILE)
+    meta = min(metas, key=len)
+    prefix = meta[:-len("glyphs.json")]
+    try:
+        if z.getinfo(meta).file_size > 40 * 1024 * 1024:
+            raise ValueError
+        listed = json.loads(z.read(meta).decode("utf-8"))["glyphs"]
+        if not isinstance(listed, list) or len(listed) > MAX_IMPORT_GLYPHS:
+            raise ValueError
+    except Exception:
+        raise ValueError(_NOT_A_PROFILE) from None
+    made = False
+    try:
+        seen = set()
+        for raw in listed:
+            g = _clean_glyph(raw)
+            if g is None or g["id"] in seen:
+                continue
+            try:
+                info = z.getinfo(f"{prefix}glyphs/{g['id']}.png")
+                if info.file_size > MAX_IMPORT_GLYPH_BYTES:
+                    continue
+                mask = cv2.imdecode(np.frombuffer(z.read(info), np.uint8), cv2.IMREAD_GRAYSCALE)
+            except Exception:
+                continue
+            if mask is None or mask.size == 0 or max(mask.shape) > 4000:
+                continue
+            os.makedirs(prof.glyph_dir, exist_ok=True)
+            made = True
+            write_png(prof.glyph_path(g["id"]), mask)   # written afresh: nothing but a picture gets in
+            prof.glyphs.append(g)
+            seen.add(g["id"])
+        if not prof.glyphs:
+            raise ValueError("This profile file holds no characters that the app can use.")
+        prof.save()
+    except BaseException:
+        if made:
+            shutil.rmtree(prof.dir, ignore_errors=True)
+        raise
+    return prof

@@ -31,7 +31,7 @@ from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from hwlib import __version__, extract, freeform, learn, loader, render, suggest
 from hwlib.charset import PALETTE, TEMPLATE_CHARS
 from hwlib.imageops import ExtractError
-from hwlib.profile import NAME_RE, Profile, list_profiles, read_grey
+from hwlib.profile import NAME_RE, Profile, export_profile, import_profile, list_profiles, read_grey
 from hwlib.template import build_template_pdf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -202,6 +202,38 @@ def get_profile(name):
     out = _summary(prof)
     out["items"] = [{"id": g["id"], "char": g["char"], "source": g["source"]} for g in prof.glyphs]
     return jsonify(out)
+
+
+@app.get("/api/profiles/<name>/export")
+def export_profile_file(name):
+    """The whole profile as one file, to keep or to move to another computer."""
+    prof = _profile(name)
+    return Response(export_profile(prof), mimetype="application/zip",
+                    headers={"Content-Disposition": f"attachment; filename={name}-handwriting.zip",
+                             "Cache-Control": "no-store"})
+
+
+@app.post("/api/profiles/import")
+def import_profile_file():
+    """Add a profile from a file saved with the route above.  It gets the
+    file's name, with a number added when that name is taken."""
+    f = request.files.get("file")
+    if f is None:
+        abort(400, "No file uploaded.")
+    stem = os.path.splitext(os.path.basename((f.filename or "").replace("\\", "/")))[0]
+    stem = re.sub(r"-handwriting( ?\(\d+\))?$", "", stem)             # "name-handwriting (1).zip"
+    base = re.sub(r"[^A-Za-z0-9_-]+", "-", stem).strip("-_")[:30] or "imported"
+    data = f.read()
+    with _profile_lock:
+        name, n = base, 1
+        while Profile(PROFILES, name).exists():
+            n += 1
+            name = f"{base}-{n}"
+        try:
+            prof = import_profile(PROFILES, data, name)
+        except ValueError as exc:
+            abort(400, str(exc))
+    return jsonify(_summary(prof))
 
 
 @app.delete("/api/profiles/<name>")

@@ -63,7 +63,9 @@ The app needs an example of each character, and it has to know which character e
 
 **Pages you have already written.** Any picture that is not the template is treated as a page of ordinary writing. The app cuts it into separate characters and shows them one page at a time with a box under each; you type what each one is (a symbol palette is provided for Greek and mathematical symbols) and leave the box empty for anything to ignore. This needs characters that do not touch, so joined-up writing will not split correctly. Once the profile has some characters, the boxes are pre-filled with guesses made from them, so each page takes less typing than the one before; check the guesses. A page on which you changed nothing is only added after you confirm it. Any page can be skipped, and you can stop at any page: what was added before is kept. If [Tesseract](https://github.com/tesseract-ocr/tesseract) is installed its guesses are used too, but it is not needed.
 
-Both ways add to the same profile, and you can remove any bad sample from the profile view. Pages waiting to be labelled belong to the profile they were uploaded for: switching to another profile sets them aside.
+Both ways add to the same profile, and you can remove any bad sample from the profile view.
+
+**A profile as a file.** "Save this profile to a file" (step 1) gives one ZIP file holding the whole profile: a copy to keep, or to take to another computer. "Load a profile from a file" adds such a file as a new profile; it never replaces one you have. The installer does the same for profiles found in a `data/profiles` folder next to it, so a ready-made profile can be delivered together with the app. Pages waiting to be labelled belong to the profile they were uploaded for: switching to another profile sets them aside.
 
 What the app tells you when a file is not what it expects:
 
