@@ -31,6 +31,7 @@ SCALE = 4.0            # pixels per template point after rectification
 _WORK = 1600           # long side of the picture while looking for the corner squares
 _MAX_SIDE = 4000       # larger pictures are shrunk first (the flat sheet is 3368 px tall)
 _DARK = 165            # once the light is divided out (paper = 255): darker than this is "dark"
+_SIZE_FIT = 0.12       # see _size_fit: true corner squares agree within 0.03, a stray blob is off by 0.18 or more
 # Distance between corner squares across / down the sheet, in square sizes.
 _SHORT = (T.MARK_CENTRES[1][0] - T.MARK_CENTRES[0][0]) / T.MARK
 _LONG = (T.MARK_CENTRES[2][1] - T.MARK_CENTRES[1][1]) / T.MARK
@@ -278,6 +279,62 @@ def _head(norm, corners):
     return orient - gap, found, page
 
 
+def _size_fit(cand, order):
+    """Do the four squares have the sizes this placing says they should?  Seen at a
+    slant, a square further away is smaller by a known amount.  Returns the largest
+    disagreement (as a log ratio; 0 = perfect) once what all four have in common,
+    such as a soft picture making every square look smaller, is taken out.  A blob
+    that only happens to lie where a corner square could be gives a large value."""
+    pts = np.float32(cand[list(order), :2])
+    M = cv2.getPerspectiveTransform(np.float32(T.MARK_CENTRES), pts).astype(np.float64)
+    out = []
+    for (x, y), side in zip(T.MARK_CENTRES, cand[list(order), 2]):
+        w = M[2, 0] * x + M[2, 1] * y + M[2, 2]
+        u = (M[0, 0] * x + M[0, 1] * y + M[0, 2]) / w
+        v = (M[1, 0] * x + M[1, 1] * y + M[1, 2]) / w
+        det = ((M[0, 0] - M[2, 0] * u) * (M[1, 1] - M[2, 1] * v) - (M[0, 1] - M[2, 1] * u) * (M[1, 0] - M[2, 0] * v)) / (w * w)
+        out.append(np.log(max(float(side), 1e-3) / max(T.MARK * np.sqrt(abs(det)), 1e-3)))
+    out = np.array(out)
+    return float(np.abs(out - np.median(out)).max())
+
+
+def _grid_fit(norm, corners):
+    """Share of the printed box borders that lie where this placing of the corner
+    squares says (rows that every sheet has).  Near 0 when the print is too faint to
+    see in the reduced picture, whatever the placing."""
+    M = cv2.getPerspectiveTransform(np.float32(T.MARK_CENTRES), np.float32(corners)).astype(np.float64)
+    rows = len(T.page_chars(T.n_pages() - 1)) // T.COLS             # full rows of the last, shortest sheet
+    across = np.arange(-3.5, 3.51, 0.5)
+    along = np.linspace(0.0, 1.0, 8)
+    segs = []
+    for r in range(rows):
+        y0 = T.GRID_Y0 + r * T.CELL_H
+        for c in range(T.COLS + 1):                                  # upright borders, below the printed label
+            x = T.GRID_X0 + c * T.CELL_W
+            segs.append((x, y0 + 0.5 * T.CELL_H, x, y0 + 0.92 * T.CELL_H))
+    for r in range(rows + 1):
+        y = T.GRID_Y0 + r * T.CELL_H
+        for c in range(T.COLS):                                      # level borders, right of the printed label
+            x0 = T.GRID_X0 + c * T.CELL_W
+            segs.append((x0 + 0.3 * T.CELL_W, y, x0 + 0.9 * T.CELL_W, y))
+    segs = np.array(segs)
+    p0, p1 = segs[:, :2], segs[:, 2:]
+    upright = (p0[:, 0] == p1[:, 0])
+    nrm = np.where(upright[:, None], [1.0, 0.0], [0.0, 1.0])
+    pts = (p0[:, None, None, :] + along[None, None, :, None] * (p1 - p0)[:, None, None, :]
+           + across[None, :, None, None] * nrm[:, None, None, :])   # segment, across, along, xy
+    flat = cv2.perspectiveTransform(pts.reshape(1, -1, 2), M)[0].astype(np.float32)
+    vals = cv2.remap(norm, flat[None, :, 0].copy(), flat[None, :, 1].copy(), cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_CONSTANT, borderValue=255).reshape(len(segs), len(across), len(along))
+    prof = np.median(vals, axis=2)
+    low = prof.argmin(axis=1)
+    paper = np.minimum(prof[:, :3].mean(axis=1), prof[:, -3:].mean(axis=1))
+    depth = paper - prof.min(axis=1)
+    thin = (prof < (paper - 0.5 * depth)[:, None]).sum(axis=1) <= 5
+    hit = (np.abs(across[low]) <= 2.0) & (depth >= 3.0) & thin
+    return float(hit.mean())
+
+
 def _clear(norm, p, q, side):
     """Share of the straight line between two squares that runs over light ground."""
     d = float(np.hypot(*(q - p)))
@@ -426,7 +483,7 @@ def _locate(grey):
     for level in (_DARK, 208):                           # second look: low toner, glare on a square
         cand = _squares(norm, level)
         fours, threes = _layouts(cand)
-        best, free = None, []
+        best, free, reads = None, [], []
         for (i, j, k, l) in fours:
             for order in ((i, j, k, l), (k, l, i, j), (j, i, l, k), (l, k, j, i)):    # turned, and mirrored
                 res = _head(norm, cand[list(order), :2])
@@ -437,9 +494,24 @@ def _locate(grey):
                 rank = (res[1], res[1] and res[2] is not None, res[0])
                 if best is None or rank > best[0]:
                     best = (rank, order, res)
-        if best is not None and best[2][1] and best[2][2] is not None:
-            pts = np.array([_refine(grey, cand[t, :2] / f, cand[t, 2] / f) for t in best[1]])
-            return pts, best[2][2]
+                if rank[1]:
+                    reads.append((_size_fit(cand, order), order, res))
+        if reads:
+            # More than one placing can read when a dark blob lies near a corner of the sheet (a knot in
+            # the desk, a coin, a punch hole).  The squares of the true placing have the sizes that the
+            # placing itself predicts; where that leaves a doubt, the printed grid decides.
+            least = min(r[0] for r in reads)
+            close = [r for r in reads if r[0] <= least + 0.03]
+            fit, order, res = max(close, key=lambda r: (round(_grid_fit(norm, cand[list(r[1]), :2]), 1)
+                                                        if len(close) > 1 else 0.0, r[2][0]))
+            if fit <= _SIZE_FIT:
+                pts = np.array([_refine(grey, cand[t, :2] / f, cand[t, 2] / f) for t in order])
+                return pts, res[2]
+            # Four dark blobs where the corner squares could be, but not of the right sizes: one of
+            # them is something else, and the corner square it stands in for cannot be seen.
+            if why is None or level == _DARK:
+                why = ExtractError(_THREE.format(where="covered, in deep shadow or washed out by glare"))
+            continue
         if level == _DARK:
             why = ExtractError(_NO_PAGE) if best is not None and best[2][1] else _evidence(norm, cand, free, threes)
         elif why is None and best is not None and best[2][1]:

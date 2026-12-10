@@ -9,7 +9,9 @@ async function api(path, options = {}) {
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
     try { message = (await res.json()).error || message; } catch (_) { /* not JSON */ }
-    throw new Error(message);
+    const err = new Error(message);
+    err.status = res.status;
+    throw err;
   }
   return res;
 }
@@ -24,7 +26,10 @@ async function busy(button, label, fn) {
   const old = button.textContent;
   button.disabled = true;
   button.textContent = label;
-  try { await fn(); } finally { button.disabled = false; button.textContent = old; }
+  try { await fn(); } finally {
+    button.disabled = false;
+    if (button.textContent === label) button.textContent = old;     // unless fn gave it a new one
+  }
 }
 
 /* ---------- profiles ---------- */
@@ -73,19 +78,25 @@ async function showProfile() {
   $("convert").disabled = p.glyphs === 0;
 }
 
-$("profile-select").onchange = (e) => { current = e.target.value; showProfile(); };
+$("profile-select").onchange = (e) => {
+  if (!leaveProfile()) { e.target.value = current; return; }
+  current = e.target.value;
+  showProfile();
+};
 $("profile-create").onclick = async () => {
   const name = $("profile-name").value.trim();
   try {
     await api("/api/profiles", { method: "POST", headers: { "Content-Type": "application/json" },
                                  body: JSON.stringify({ name }) });
     $("profile-name").value = "";
-    await loadProfiles(name);
+    await loadProfiles(leaveProfile() ? name : current);
   } catch (err) { status($("profile-status"), err.message, true); }
 };
 $("profile-delete").onclick = async () => {
-  if (!confirm(`Delete the profile "${current}" and all its handwriting samples?`)) return;
+  if (!confirm(`Delete the profile "${current}" and all its handwriting samples?` +
+               (queue.length ? " The pages waiting to be labelled are set aside too." : ""))) return;
   await api(`/api/profiles/${current}`, { method: "DELETE" });
+  leaveProfile(false);
   await loadProfiles();
 };
 
@@ -95,6 +106,12 @@ $("profile-delete").onclick = async () => {
 // is cut into pieces that are labelled here, one page at a time.
 let queue = [];              // pages of ordinary handwriting still to label: {sample, file, pieces}
 let labelled = 0;            // pages dealt with since the last upload
+let touched = false;         // has anything been typed on the page on screen?
+let uploading = false;
+// Files the app may be wrong about: taken for the template but not readable, or
+// printed (typeset) pages. The user can say that they are pages of handwriting.
+let refused = { unreadable: [], typeset: [] };
+const MAX_UPLOAD = 200 * 1024 * 1024;
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 function listed(items, limit = 6) {
@@ -118,6 +135,28 @@ function reportLine(text, files, bad = false) {
   return li;
 }
 
+// The app can be wrong about what a file shows; the user knows.
+function overruleLine(text, files) {
+  const li = document.createElement("li");
+  const button = document.createElement("button");
+  button.className = "secondary";
+  button.textContent = text;
+  button.onclick = (e) => busy(e.target, "Reading…", () => addFiles(files, true));
+  li.append(button);
+  return li;
+}
+
+// One line per distinct message, with the files it is about.
+function groupByMessage(results) {
+  const grouped = new Map();
+  for (const r of results) {
+    const key = `${r.kind}|${r.message || ""}`;
+    if (!grouped.has(key)) grouped.set(key, { kind: r.kind, message: r.message || "", files: [] });
+    grouped.get(key).files.push(r.file);
+  }
+  return [...grouped.values()];
+}
+
 function showReport(results) {
   const lines = [];
   const template = results.filter((r) => r.kind === "template");
@@ -132,12 +171,14 @@ function showReport(results) {
   }
   const pages = results.filter((r) => r.kind === "freeform");
   if (pages.length) {
-    lines.push(reportLine(
-      `${plural(pages.length, "picture is a page", "pictures are pages")} of ordinary writing, not the template. ` +
+    const line = reportLine(
+      `${pages.length === 1 ? "1 page is" : `${pages.length} pages are`} ordinary writing, not the template. ` +
       `Tell the app what the characters are, below${pages.length > 1 ? ", one page at a time" : ""}.` +
       (pages.length > 2 ? " You need not do them all: what you have added is kept when you stop." : "") +
       (!template.length && pages.length > 2
-        ? " That is a lot of typing for many pages: filling in the template (the first box above) is much quicker." : "")));
+        ? " That is a lot of typing for many pages: filling in the template (the first box above) is much quicker." : ""));
+    line.dataset.kind = "freeform";       // taken away again when the last of these pages is done
+    lines.push(line);
   }
   const typeset = results.filter((r) => r.kind === "typeset");
   if (typeset.length) {
@@ -148,62 +189,83 @@ function showReport(results) {
       ", not handwriting, so the app cannot learn your handwriting from " + (typeset.length > 1 ? "them" : "it") +
       ". The document you want in your handwriting goes in step 3, further down. Here, the app needs pages you wrote by hand.",
       typeset.map((r) => r.file), true));
+    if (refused.typeset.length) {
+      lines.push(overruleLine("I wrote on these printed pages by hand: read my handwriting on them", refused.typeset));
+    }
   }
-  const grouped = new Map();          // one line per distinct problem, not one per file
-  for (const r of results) {
-    if (r.kind !== "unreadable" && r.kind !== "error") continue;
-    const key = `${r.kind}|${r.message}`;
-    if (!grouped.has(key)) grouped.set(key, { kind: r.kind, message: r.message, files: [] });
-    grouped.get(key).files.push(r.file);
-  }
-  for (const g of grouped.values()) {
+  for (const g of groupByMessage(results.filter((r) => r.kind === "unreadable" || r.kind === "error"))) {
     const n = g.files.length;
     const lead = g.kind === "unreadable"
       ? `${plural(n, "picture shows", "pictures show")} the template but could not be read. `
       : `${plural(n, "file", "files")} could not be used. `;
     lines.push(reportLine(lead + g.message, g.files, true));
   }
-  if (unread.length) {
-    // The app can be wrong about what a picture shows; the user knows.
-    const li = document.createElement("li");
-    const button = document.createElement("button");
-    button.className = "secondary";
-    button.textContent = unread.length > 1 ? "These are not the template: they are pages of my own writing"
-                                           : "This is not the template: it is a page of my own writing";
-    button.onclick = (e) => busy(e.target, "Reading…", () => addFiles(unread, true));
-    li.append(button);
-    lines.push(li);
+  if (refused.unreadable.length) {
+    lines.push(overruleLine(refused.unreadable.length > 1
+      ? "These are not the template: they are pages of my own writing"
+      : "This is not the template: it is a page of my own writing", refused.unreadable));
   }
-  for (const r of results) if (r.kind === "note") lines.push(reportLine(r.message));
+  const full = results.filter((r) => r.kind === "full");
+  if (full.length) {
+    lines.push(reportLine(
+      `${plural(full.length, "page was", "pages were")} not taken, because too many pages are waiting to be labelled already. ` +
+      `Label or skip the pages that are waiting, then upload ${full.length > 1 ? "these" : "this one"} again.`,
+      full.map((r) => r.file), true));
+  }
+  for (const g of groupByMessage(results.filter((r) => r.kind === "note"))) lines.push(reportLine(g.message, g.files));
   $("upload-report").replaceChildren(...lines);
   $("upload-report").hidden = lines.length === 0;
 }
 
-let unread = [];             // files the app took for the template but could not read
-
 async function addFiles(files, ordinary = false) {
+  if (uploading) return;
+  uploading = true;
   const out = $("upload-status");
+  const locked = [$("upload"), $("profile-select"), $("profile-create"), $("profile-delete")];
+  const was = locked.map((el) => el.disabled);
+  locked.forEach((el) => { el.disabled = true; });    // the pages are read into the profile chosen now
   $("upload-report").hidden = true;
+  status($("sample-status"), "");
   const results = [];
-  const again = [];
-  for (let i = 0; i < files.length; i++) {
-    status(out, `Reading ${files.length > 1 ? `file ${i + 1} of ${files.length}` : "the file"}: ${files[i].name}`);
-    const form = new FormData();
-    form.append("file", files[i]);
-    if (ordinary) form.append("ordinary", "1");
-    try {
-      const r = await getJSON(`/api/profiles/${current}/upload`, { method: "POST", body: form });
-      results.push(...r.results);
-      if (r.results.some((x) => x.kind === "unreadable")) again.push(files[i]);
-    } catch (err) {
-      const lost = err instanceof TypeError;       // the request itself failed: the app is not answering
-      results.push({ kind: "error", file: files[i].name,
-                     message: lost ? "The app did not answer. Is it still running?" : err.message });
-      if (lost) break;
+  const again = { unreadable: [], typeset: [] };
+  try {
+    for (let i = 0; i < files.length; i++) {
+      status(out, `Reading ${files.length > 1 ? `file ${i + 1} of ${files.length}` : "the file"}: ${files[i].name}`);
+      if (files[i].size > MAX_UPLOAD) {
+        results.push({ kind: "error", file: files[i].name,
+                       message: "This file is too large for the app (over 200 MB). Save it at a lower quality, or split it into smaller files." });
+        continue;
+      }
+      const form = new FormData();
+      form.append("file", files[i]);
+      if (ordinary) form.append("ordinary", "1");
+      // The pages this window still wants: the app keeps those whatever else arrives.
+      form.append("waiting", [...queue, ...results.filter((r) => r.kind === "freeform")].map((r) => r.sample).join(","));
+      try {
+        const r = await getJSON(`/api/profiles/${current}/upload`, { method: "POST", body: form });
+        results.push(...r.results);
+        for (const kind of ["unreadable", "typeset"]) {
+          if (r.results.some((x) => x.kind === kind)) again[kind].push(files[i]);
+        }
+      } catch (err) {
+        if (!(err instanceof TypeError)) {
+          results.push({ kind: "error", file: files[i].name, message: err.message });
+          continue;
+        }
+        // The request itself failed: the app is gone, or the browser could not read the file.
+        const alive = await fetch("/api/meta").then((r) => r.ok, () => false);
+        results.push({ kind: "error", file: files[i].name, message: alive
+          ? "The browser could not read this file. Has it been moved or deleted, or is it on a phone or a drive that is no longer connected?"
+          : "The app did not answer. Is it still running?" });
+        if (!alive) break;
+      }
     }
+  } finally {
+    locked.forEach((el, i) => { el.disabled = was[i]; });
+    uploading = false;
   }
   status(out, "");
-  unread = again;
+  refused = again;
   showReport(results);
   await loadProfiles(current);
   // Pages still waiting from an earlier upload stay in the queue, and the page being
@@ -211,7 +273,11 @@ async function addFiles(files, ordinary = false) {
   const waiting = queue.length > 0;
   if (!waiting) labelled = 0;
   queue.push(...results.filter((r) => r.kind === "freeform"));
-  if (waiting) showSampleTitle(); else await showSample();
+  if (waiting) showSampleTitle();
+  else {
+    const note = await showSample();
+    if (note) status($("sample-status"), note, true);
+  }
 }
 
 $("upload").onclick = (e) => busy(e.target, "Reading…", async () => {
@@ -231,23 +297,37 @@ function showSampleTitle() {
   $("labeller-title").textContent =
     (total > 1 ? `Page ${labelled + 1} of ${total}: ` : "") + `${page.file} (${plural(page.pieces, "piece", "pieces")})`;
   $("sample-save").textContent = queue.length > 1 ? "Add these characters and show the next page" : "Add these characters";
-  $("sample-skip").hidden = $("sample-stop").hidden = queue.length < 2;
+  $("sample-stop").hidden = queue.length < 2;        // with one page left, stopping is skipping
 }
 
+function closeLabeller() {
+  $("labeller").hidden = true;
+  $("label-lines").replaceChildren();
+  touched = false;
+  // "Tell the app what the characters are, below" is no longer true.
+  document.querySelectorAll('#upload-report li[data-kind="freeform"]').forEach((li) => li.remove());
+  $("upload-report").hidden = $("upload-report").children.length === 0;
+}
+
+// Show the first page that is waiting. Pages the app no longer holds are passed over;
+// returns a sentence about those, or "".
 async function showSample() {
-  const out = $("sample-status");
-  status(out, "");
-  if (!queue.length) { $("labeller").hidden = true; $("label-lines").replaceChildren(); return; }
-  const page = queue[0];
-  let r;
-  try {
-    r = await getJSON(`/api/samples/${page.sample}?profile=${encodeURIComponent(current)}`);
-  } catch (err) {
-    queue.shift(); labelled += 1;
-    await showSample();
-    status(out, `${page.file}: ${err.message}`, true);
-    return;
+  const lost = [];
+  let r = null;
+  while (queue.length && !r) {
+    try {
+      r = await getJSON(`/api/samples/${queue[0].sample}?profile=${encodeURIComponent(current)}`);
+    } catch (err) {
+      lost.push(queue.shift().file);
+      labelled += 1;
+    }
   }
+  const note = lost.length
+    ? `${plural(lost.length, "page is", "pages are")} no longer in the app's memory and could not be shown: ` +
+      `${listed(lost)}. Upload ${lost.length > 1 ? "them" : "it"} again.`
+    : "";
+  if (!r) { closeLabeller(); return note; }
+  const page = queue[0];
   const lines = new Map();
   for (const g of r.glyphs) {
     if (!lines.has(g.line)) lines.set(g.line, []);
@@ -274,6 +354,7 @@ async function showSample() {
       if (g.suggestion) { input.classList.add("guess"); guesses += 1; }
       input.onfocus = () => { lastInput = input; input.select(); };
       input.oninput = (ev) => {
+        touched = true;
         input.classList.remove("guess");
         countLabels();
         // One character typed: go on to the next box, so a page can be typed straight through.
@@ -290,44 +371,101 @@ async function showSample() {
     return row;
   }));
   page.pieces = r.glyphs.length;
+  touched = false;
+  lastInput = null;
   showSampleTitle();
   $("guess-note").hidden = guesses === 0;
   $("labeller").hidden = false;
   countLabels();
+  return note;
 }
 
-async function nextSample(message) {
+async function nextSample(message, bad = false) {
   queue.shift(); labelled += 1;
   await loadProfiles(current);
-  await showSample();
-  status($("sample-status"), message + (queue.length ? "" : " All pages are done."));
-  (queue.length ? $("labeller") : $("step-sample")).scrollIntoView({ behavior: "smooth", block: "start" });
+  const note = await showSample();
+  const out = $("sample-status");
+  status(out, [message, note, queue.length ? "" : "All pages are done."].filter(Boolean).join(" "), bad || !!note);
+  if (queue.length) $("labeller").scrollIntoView({ behavior: "smooth", block: "start" });
+  else out.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
-$("sample-save").onclick = (e) => busy(e.target, "Saving…", async () => {
+// Forget the pages that are waiting, here and in the app.
+function dropQueue() {
+  for (const page of queue) api(`/api/samples/${page.sample}`, { method: "DELETE" }).catch(() => {});
+  queue = [];
+  closeLabeller();
+}
+
+// The three buttons under a page. One action at a time, and none by the second click of
+// a double-click: that click would land on the next page, which nobody has looked at yet.
+const labelButtons = () => [$("sample-save"), $("sample-skip"), $("sample-stop")];
+function onLabelButton(id, label, fn) {
+  $(id).onclick = async (e) => {
+    if (e.detail > 1 || labelButtons().some((b) => b.disabled)) return;
+    labelButtons().forEach((b) => { b.disabled = true; });
+    try { await busy(e.target, label, fn); } finally { labelButtons().forEach((b) => { b.disabled = false; }); }
+  };
+}
+
+onLabelButton("sample-save", "Saving…", async () => {
+  const page = queue[0];
   const labels = {};
   document.querySelectorAll("#label-lines input").forEach((i) => {
     const v = i.value.trim();
     if ([...v].length === 1) labels[i.dataset.index] = v;
   });
+  const n = Object.keys(labels).length;
+  // Guesses nobody looked at must not slip into the profile by one click.
+  if (n && !touched && !confirm(
+    `The ${n === 1 ? "label" : `${n} labels`} on this page ${n === 1 ? "is the app's guess" : "are the app's guesses"}, ` +
+    `and you have not changed anything. Guesses can be wrong.\n\nAdd ${n === 1 ? "it" : "them"} to the profile as ${n === 1 ? "it is" : "they are"}?`)) return;
   try {
-    const r = await getJSON(`/api/profiles/${current}/samples/${queue[0].sample}`, {
+    const r = await getJSON(`/api/profiles/${current}/samples/${page.sample}`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ labels }) });
     await nextSample(`Added ${plural(r.added, "character", "characters")} to the profile.`);
-  } catch (err) { status($("sample-status"), err.message, true); }
+  } catch (err) {
+    // 404: the app no longer holds this page (it was restarted). Nothing can be done with it here.
+    if (err.status === 404) await nextSample(`${page.file}: ${err.message}`, true);
+    else status($("sample-status"), err.message, true);
+  }
 });
 
-$("sample-skip").onclick = async () => {
+onLabelButton("sample-skip", "Skipping…", async () => {
+  if (touched && !confirm("Skip this page? The labels you typed on it will not be added to the profile.")) return;
   api(`/api/samples/${queue[0].sample}`, { method: "DELETE" }).catch(() => {});
   await nextSample("Page skipped.");
-};
+});
 
-$("sample-stop").onclick = async () => {
-  for (const page of queue) api(`/api/samples/${page.sample}`, { method: "DELETE" }).catch(() => {});
-  queue = [];
-  await showSample();
-  status($("upload-status"), "The remaining pages were set aside. Upload them again whenever you like.");
-};
+onLabelButton("sample-stop", "Stopping…", async () => {
+  if (touched && !confirm("Stop now? The labels you typed on the page on screen have not been added to the profile yet, " +
+                          "and will be lost.\n\nTo keep them, press Cancel and then \"Add these characters\" first.")) return;
+  dropQueue();
+  status($("sample-status"), "The pages that were left were set aside. The characters you added before are kept. " +
+                             "Upload the pages again whenever you like.");
+});
+
+// Pages waiting to be labelled belong to the profile they were uploaded for. Before another
+// profile is shown they are set aside; returns false when the user would rather stay.
+function leaveProfile(ask = true) {
+  if (ask && queue.length && !confirm(
+    `${plural(queue.length, "page is", "pages are")} still waiting to be labelled for the profile "${current}". ` +
+    `If you go on, ${queue.length === 1 ? "it is" : "they are"} set aside` +
+    `${touched ? ", and the labels typed on the page on screen are lost" : ""}.\n\nGo on?`)) return false;
+  dropQueue();
+  refused = { unreadable: [], typeset: [] };
+  $("upload-report").replaceChildren();
+  $("upload-report").hidden = true;
+  status($("upload-status"), "");
+  status($("sample-status"), "");
+  return true;
+}
+
+// Closing or reloading the window loses what was typed on the page on screen.
+let closing = false;         // the app itself asked this window to close
+window.addEventListener("beforeunload", (e) => {
+  if (queue.length && touched && !closing) { e.preventDefault(); e.returnValue = ""; }
+});
 
 /* ---------- convert ---------- */
 $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
@@ -385,6 +523,7 @@ if (window.EventSource) {
     link.close();
     $("stopped").textContent = "The app was closed to be updated or removed. You can close this window.";
     $("stopped").hidden = false;
+    closing = true;
     window.close();
   });
 }
@@ -398,7 +537,14 @@ if (window.EventSource) {
   $("palette").replaceChildren(...meta.palette.map((ch) => {
     const b = document.createElement("button");
     b.type = "button"; b.textContent = ch;
-    b.onclick = () => { if (lastInput) { lastInput.value = ch; countLabels(); lastInput.focus(); } };
+    b.onclick = () => {
+      if (!lastInput) return;
+      lastInput.value = ch;
+      lastInput.classList.remove("guess");
+      touched = true;
+      countLabels();
+      lastInput.focus();
+    };
     return b;
   }));
   await loadProfiles();

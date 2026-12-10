@@ -50,7 +50,7 @@ app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024
 # Pages of ordinary handwriting waiting to be labelled: id -> {"name", "glyphs"}.
 _samples = OrderedDict()
 _samples_lock = threading.Lock()
-MAX_SAMPLES, MAX_PIECES = 300, 60000
+MAX_SAMPLES, MAX_PIECES = 300, 100000
 _profile_lock = threading.Lock()                # one change to a profile at a time
 
 # Pages that currently have the app open (see /api/alive and _stop_when_closed).
@@ -240,36 +240,51 @@ def _sample(sid):
     return sample
 
 
-def _keep_sample(name, glyphs):
-    """Remember a page of ordinary handwriting until it has been labelled."""
+def _keep_sample(name, glyphs, wanted=()):
+    """Remember a page of ordinary handwriting until it has been labelled.
+    Returns its id, or None when too many pages are waiting already.
+
+    ``wanted``: the pages the user's window is still waiting to label.  Pages
+    nobody waits for any more (their window was closed or reloaded) make room
+    first; a page that is waiting, such as the one on screen, is never dropped."""
     sid = uuid.uuid4().hex
     with _samples_lock:
-        _samples[sid] = {"name": name, "glyphs": glyphs}
-        while len(_samples) > MAX_SAMPLES or sum(len(v["glyphs"]) for v in _samples.values()) > MAX_PIECES:
-            if len(_samples) == 1:
+        def full():
+            pieces = sum(len(v["glyphs"]) for v in _samples.values())
+            return len(_samples) >= MAX_SAMPLES or pieces + len(glyphs) > MAX_PIECES
+        for old in [k for k in _samples if k not in wanted]:
+            if not full():
                 break
-            _samples.popitem(last=False)
+            del _samples[old]
+        if _samples and full():
+            return None
+        _samples[sid] = {"name": name, "glyphs": glyphs}
     return sid
 
 
-def _read_page(name, img, typeset, label, ordinary=False):
+def _read_page(name, img, typeset, label, ordinary=False, wanted=()):
     """Work out what one uploaded image is and deal with it; returns its line of
     the report, or None for nothing to report.
 
-    ``ordinary``: the user says that the pictures the app took for the template,
-    but could not read, are pages of ordinary writing.  Only those are dealt
-    with; the others were dealt with when the file was first uploaded."""
+    ``typeset``: the image is a PDF page of printed text.
+
+    ``ordinary``: the user says that the app was wrong about this file: what it
+    took for an unreadable template page is a page of ordinary writing, and
+    what it called a printed page has handwriting on it (the image is then that
+    page without its text).  Only those pages are dealt with; the others were
+    dealt with when the file was first uploaded."""
     what = extract.read_page(img)
-    if ordinary and what[0] != "unreadable":
-        return None
-    if what[0] == "template":
+    if ordinary:
+        if what[0] == "template" or (what[0] == "other" and not typeset):
+            return None
+    elif what[0] == "template":
         with _profile_lock:
             prof = _profile(name)                       # the newest state: uploads may overlap
             added = learn.add_template_page(prof, what[2], extract.SCALE)
         return {"kind": "template", "file": label, "page": what[1] + 1, "found": len(what[2]), "added": added}
-    if what[0] == "unreadable" and not ordinary:
+    elif what[0] == "unreadable":
         return {"kind": "unreadable", "file": label, "message": what[1]}
-    if typeset:
+    elif typeset:
         return {"kind": "typeset", "file": label}
     try:
         glyphs = freeform.segment_freeform(img)
@@ -278,7 +293,10 @@ def _read_page(name, img, typeset, label, ordinary=False):
     except Exception:
         app.logger.exception("reading a page of handwriting failed")
         return {"kind": "error", "file": label, "message": "This picture could not be read."}
-    return {"kind": "freeform", "file": label, "sample": _keep_sample(label, glyphs), "pieces": len(glyphs)}
+    sid = _keep_sample(label, glyphs, wanted)
+    if sid is None:
+        return {"kind": "full", "file": label}
+    return {"kind": "freeform", "file": label, "sample": sid, "pieces": len(glyphs)}
 
 
 @app.post("/api/profiles/<name>/upload")
@@ -289,30 +307,39 @@ def upload(name):
     A page of the template is read into the profile at once.  Anything else is
     treated as a page of ordinary handwriting: it is cut into pieces and kept
     for the user to label (see the /api/samples routes).  A typeset PDF, which
-    belongs in step 3, is reported as such.  With the form field ordinary=1 the
-    file is one the app took for an unreadable template, wrongly: see _read_page."""
-    prof = _profile(name)
+    belongs in step 3, is reported as such.
+
+    Form fields: ``ordinary=1`` when the user overrules what the app said about
+    this file (see _read_page); ``waiting``, the ids of the pages the window is
+    still waiting to label (see _keep_sample)."""
+    _profile(name)
     f = request.files.get("file")
     if f is None:
         abort(400, "No file uploaded.")
     filename = os.path.basename((f.filename or "").replace("\\", "/")) or "file"
     ordinary = request.form.get("ordinary") == "1"
+    wanted = {sid for sid in request.form.get("waiting", "").split(",") if sid}
     results, total, done = [], 1, 0
     try:
-        info, pages = loader.open_upload(f.read(), filename)
+        info, pages = loader.open_upload(f.read(), filename, ink_only=ordinary)
         total = info["pages"]
         for img, typeset in pages:
             done += 1
             label = filename if total == 1 else f"{filename}, page {done}"
-            result = _read_page(name, img, typeset, label, ordinary)
+            result = _read_page(name, img, typeset, label, ordinary, wanted)
             del img
-            if result is not None:
-                results.append(result)
-            if (info["typeset"] and done == min(total, 3) and len(results) == done
+            if result is None:
+                continue
+            if result["kind"] == "error" and info["typeset"] and not typeset and not ordinary:
+                continue                    # an empty page, or a figure, in a printed document
+            results.append(result)
+            if result["kind"] == "freeform":
+                wanted.add(result["sample"])
+            if (info["all_typeset"] and not ordinary and done == min(total, 3) and len(results) == done
                     and all(r["kind"] == "typeset" for r in results)):
                 # The document to convert, given here by mistake: no need to go through all of it.
                 pages.close()
-                return jsonify(results=[{"kind": "typeset", "file": filename, "whole": True}], profile=_summary(prof))
+                break
     except ExtractError as exc:
         results.append({"kind": "error", "file": filename, "message": str(exc)})
     except Exception:
@@ -320,10 +347,13 @@ def upload(name):
         results.append({"kind": "error", "file": filename,
                         "message": "This file could not be opened as a picture or a PDF."})
     else:
-        if done < total and not ordinary:
+        if results and all(r["kind"] == "typeset" for r in results):
+            results = [{"kind": "typeset", "file": filename, "whole": True}]
+        elif done < total and not ordinary:
             results.append({"kind": "note", "file": filename,
-                            "message": f"{filename} has {total} pages; the first {done} were read. "
-                                       "To use other pages, save them as a PDF of their own."})
+                            "message": f"This PDF has more pages than the app reads in one go: only the "
+                                       f"first {done} were read. To use the others, save them as a PDF "
+                                       "of their own."})
     return jsonify(results=results, profile=_summary(_profile(name)))
 
 

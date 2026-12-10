@@ -61,16 +61,17 @@ The app needs an example of each character, and it has to know which character e
 
 **Template sheet (easiest, best result).** Download the three-page template from the app, print it, and write each character in its box, resting on the blue line. Letters and digits appear twice so the output can alternate between two versions of each. Photograph or scan each page, flat, with the four black corner squares in the picture, and upload them in any order. Empty boxes are skipped. Without a printer, the template can be filled in on a tablet and saved as pictures or a PDF.
 
-**Pages you have already written.** Any picture that is not the template is treated as a page of ordinary writing. The app cuts it into separate characters and shows them one page at a time with a box under each; you type what each one is (a symbol palette is provided for Greek and mathematical symbols) and leave the box empty for anything to ignore. This needs characters that do not touch, so joined-up writing will not split correctly. Once the profile has some characters, the boxes are pre-filled with guesses made from them, so each page takes less typing than the one before; check the guesses. If [Tesseract](https://github.com/tesseract-ocr/tesseract) is installed its guesses are used too, but it is not needed.
+**Pages you have already written.** Any picture that is not the template is treated as a page of ordinary writing. The app cuts it into separate characters and shows them one page at a time with a box under each; you type what each one is (a symbol palette is provided for Greek and mathematical symbols) and leave the box empty for anything to ignore. This needs characters that do not touch, so joined-up writing will not split correctly. Once the profile has some characters, the boxes are pre-filled with guesses made from them, so each page takes less typing than the one before; check the guesses. A page on which you changed nothing is only added after you confirm it. Any page can be skipped, and you can stop at any page: what was added before is kept. If [Tesseract](https://github.com/tesseract-ocr/tesseract) is installed its guesses are used too, but it is not needed.
 
-Both ways add to the same profile, and you can remove any bad sample from the profile view.
+Both ways add to the same profile, and you can remove any bad sample from the profile view. Pages waiting to be labelled belong to the profile they were uploaded for: switching to another profile sets them aside.
 
-What the app tells you when a picture is not what it expects:
+What the app tells you when a file is not what it expects:
 
 - **The template, but unreadable** (a corner square cut off or covered, a blurred or very small picture, faint pencil, a curled sheet): the report says what to change. If the app is wrong and the picture is a page of your own writing, the button under the report reads it as that.
-- **A typeset PDF** (the LaTeX document itself, given here by mistake): the report says that it belongs in step 3.
+- **A typeset PDF** (the LaTeX document itself, given here by mistake; slides): the report says that it belongs in step 3. Scanned pages bound into such a PDF are still read. If you wrote on the printed pages by hand (answers on a typed problem sheet, say), the button under the report reads the pages without their printed text.
 - **A long PDF of scans**: the first 20 pages are read.
-- **A file that is not a picture** (HEIC from an iPhone, a video, a Word file, a damaged download): the report says what to upload instead.
+- **A file that is not a picture** (HEIC from an iPhone, a video, a Word file, a damaged download): the report says what to upload instead, in one line however many such files there are.
+- **Very many pages at once**: pages wait in the app's memory until they are labelled. When too many wait, further pages are not taken and the report says so; label or skip some and upload the rest again.
 
 The readers have been tried on simulated photos and scans only (tilted, shadowed, blurred, on ruled and squared paper, from tablets), not yet on a large set of real ones.
 

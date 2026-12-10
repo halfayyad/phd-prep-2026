@@ -906,7 +906,10 @@ def _suggest_labels(grey, glyphs):
         exe = _find_tesseract()
         if exe:
             pytesseract.pytesseract.tesseract_cmd = exe
-        raw = pytesseract.image_to_boxes(grey, config="--psm 6")
+        # The guesses are a convenience: a page Tesseract is slow on goes without them.
+        # (One thread: with several, Tesseract is far slower on a busy computer.)
+        os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+        raw = pytesseract.image_to_boxes(grey, config="--psm 6", timeout=25)
     except Exception:
         return
     H = grey.shape[0]

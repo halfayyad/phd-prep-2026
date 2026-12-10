@@ -30,6 +30,8 @@ MAX_FILE_BYTES = 300 * 1024 * 1024
 MIN_SIDE, MIN_LONG_SIDE = 20, 100
 MAX_PDF_PAGES = 20
 TYPESET_CHARS = 150            # a PDF page with this much visible text is printed, not handwritten
+PICTURE_SHARE = 0.25           # ... unless it has only a few words and this much of it is pictures (a scan)
+PEN_STROKES = 150              # ... or this many drawn curves (pen strokes from a tablet)
 PDF_DPI = 250
 PDF_MAX_PAGE_PIXELS = 9_000_000
 MAX_TIFF_PAGES = 20
@@ -88,18 +90,24 @@ def load_images(data, filename=""):
         return [img for img, _ in pages]
 
 
-def open_upload(data, filename=""):
+def open_upload(data, filename="", ink_only=False):
     """The same for the app, one page at a time: returns (info, pages).
 
     ``info["pages"]`` is the number of pages in the file (1 for a picture).
     ``pages`` yields (image, typeset) for the first MAX_PDF_PAGES of them;
     ``typeset`` is True for a PDF page of printed text, such as a page of a
-    LaTeX document, which is not handwriting, and ``info["typeset"]`` says
-    that the file as a whole is such a document.  Opening the file and
-    stepping through ``pages`` raise ExtractError and nothing else."""
-    label = _label(filename)
+    LaTeX document, which is not handwriting.  ``info["typeset"]`` says that
+    the file as a whole is such a document, and ``info["all_typeset"]`` that
+    every page that will be read is printed.  With ``ink_only`` the image of
+    a printed page shows the page without its text: what is left is what was
+    added to it by hand.
+
+    Opening the file and stepping through ``pages`` raise ExtractError and
+    nothing else.  The messages do not name the file, so that the same
+    problem in many files reads the same: the caller knows the name."""
+    label = _label("")
     with _plain_errors(label):
-        info, pages = _load(data, label, str(filename or ""), False)
+        info, pages = _load(data, label, str(filename or ""), False, ink_only)
     return info, _guarded(pages, label)
 
 
@@ -133,7 +141,7 @@ def _guarded(pages, label):
             close()
 
 
-def _load(data, label, filename, strict):
+def _load(data, label, filename, strict, ink_only=False):
     if data is None:
         raise ExtractError(f"{label} is empty. Choose the file again.")
     if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -148,7 +156,7 @@ def _load(data, label, filename, strict):
     kind = _sniff(data)
     ext = os.path.splitext(filename)[1].lower()
     if kind == "pdf":
-        return _load_pdf(data, label, strict)
+        return _load_pdf(data, label, strict, ink_only)
     if kind == "heif":
         return _pictures(_load_heif(data, label))
     if kind == "video":
@@ -163,7 +171,7 @@ def _load(data, label, filename, strict):
                            "Export the page as PNG or PDF and upload that.")
     images = _decode_pictures(data, label)
     if images is None and (ext == ".pdf" or data.lstrip()[:1] == b"%"):
-        return _load_pdf(data, label, strict)
+        return _load_pdf(data, label, strict, ink_only)
     if images is None:
         if kind == "avif":
             raise ExtractError(f"{label} is an AVIF picture, which this app cannot open. "
@@ -177,12 +185,13 @@ def _load(data, label, filename, strict):
 
 
 def _pictures(images):
-    return {"pages": len(images), "typeset": False}, ((img, False) for img in images)
+    info = {"pages": len(images), "typeset": False, "all_typeset": False}
+    return info, ((img, False) for img in images)
 
 
 # -- PDF ---------------------------------------------------------------
 
-def _load_pdf(data, label, strict):
+def _load_pdf(data, label, strict, ink_only=False):
     """(info, iterator over (image, typeset)) for a PDF, as open_upload.  ``strict``
     refuses a PDF with more than MAX_PDF_PAGES pages; otherwise only that
     many are read."""
@@ -212,14 +221,17 @@ def _load_pdf(data, label, strict):
     except BaseException:
         _close(doc)
         raise
-    return {"pages": count, "typeset": whole}, _pdf_pages(doc, label, typeset)
+    info = {"pages": count, "typeset": whole, "all_typeset": whole and all(typeset)}
+    return info, _pdf_pages(doc, label, typeset, ink_only)
 
 
-def _pdf_pages(doc, label, typeset):
+def _pdf_pages(doc, label, typeset, ink_only=False):
     try:
         for number, printed in enumerate(typeset):
             try:
                 page = doc[number]
+                if printed and ink_only:
+                    _remove_text(page)
                 rect = page.rect
                 inches = max(rect.width, 1.0) * max(rect.height, 1.0) / 5184.0
                 dpi = int(min(PDF_DPI, (PDF_MAX_PAGE_PIXELS / inches) ** 0.5))
@@ -229,9 +241,9 @@ def _pdf_pages(doc, label, typeset):
             except MemoryError:
                 raise
             except Exception:
-                raise ExtractError(f"Page {number + 1} of {label} could not be read; the PDF is "
-                                   "probably damaged. Create it again, or upload photos (JPG or "
-                                   "PNG) of the pages instead.") from None
+                raise ExtractError(f"Page {number + 1} of {label[0].lower() + label[1:]} could not "
+                                   "be read; the PDF is probably damaged. Create it again, or "
+                                   "upload photos (JPG or PNG) of the pages instead.") from None
             yield img, printed
     finally:
         _close(doc)
@@ -261,17 +273,51 @@ def _visible_text(page):
             return 0
 
 
+def _remove_text(page):
+    """Take the text off a PDF page (of the copy in memory), leaving its
+    pictures and drawn lines: on a printed sheet that was written on, that is
+    the handwriting.  The page stays as it is if this fails."""
+    try:
+        page.add_redact_annot(page.rect, fill=False)
+        page.apply_redactions(images=0, graphics=0, text=0)     # 0: leave pictures and line art alone
+    except Exception:
+        pass
+
+
+def _written_on(page):
+    """Is a good part of this PDF page pictures (a scan, a photo of a page),
+    or does it carry many drawn curves (pen strokes from a tablet)?"""
+    try:
+        area = max(abs(page.rect.get_area()), 1.0)
+        pictures = 0.0
+        for info in page.get_image_info():
+            pictures += abs((pymupdf.Rect(info["bbox"]) & page.rect).get_area())
+            if pictures >= PICTURE_SHARE * area:
+                return True
+        strokes = 0
+        for path in page.get_cdrawings():
+            strokes += len(path.get("items", ()))
+            if strokes >= PEN_STROKES:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _typeset_pages(doc, pages):
     """(flags, whole): for each of the first ``pages`` pages, is it printed
-    text (a LaTeX or word-processor document) and not a picture of
-    handwriting; and is the document as a whole such a document?  In a
-    printed document a page with only a few words (a title page) counts too,
-    but not a page without any text, which may be a scan bound into it."""
+    text (a LaTeX or word-processor document, slides) and not a picture of
+    handwriting; and is the document as a whole such a document?
+
+    A page with a good deal of text is printed.  One with only a few words
+    is printed too (a slide, a title page) unless it is a scan or a tablet
+    page that merely carries a typed heading or page number.  A page without
+    any text is never printed: it may be a scan bound into the document."""
     try:
         text = [_visible_text(doc[n]) for n in range(pages)]
+        printed = [n >= TYPESET_CHARS or (n > 0 and not _written_on(doc[i])) for i, n in enumerate(text)]
     except Exception:
         return [False] * pages, False
-    printed = [n >= TYPESET_CHARS for n in text]
     whole = 2 * sum(printed) >= pages
     if whole:
         printed = [n > 0 for n in text]
@@ -313,8 +359,9 @@ def _fit(img, label, limit):
     """Refuse pictures too small to be of use; scale down very large ones."""
     h, w = img.shape[:2]
     if min(w, h) < MIN_SIDE or max(w, h) < MIN_LONG_SIDE:
-        raise ExtractError(f"{label} is only {w} x {h} pixels, too small to read handwriting from. "
-                           "Upload the original photo or scan, not a preview or thumbnail of it.")
+        raise ExtractError(f"{label} is a very small picture (under {MIN_LONG_SIDE} pixels), too small "
+                           "to read handwriting from. Upload the original photo or scan, not a "
+                           "preview or thumbnail of it.")
     if w * h > limit:
         s = (limit / float(w * h)) ** 0.5
         img = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
@@ -365,9 +412,8 @@ def _decode_pillow(data, label):
             if fmt == "TIFF":
                 frames = int(getattr(im, "n_frames", 1) or 1)
                 if frames > MAX_TIFF_PAGES:
-                    raise ExtractError(f"{label} has {frames} pages; the app reads at most "
-                                       f"{MAX_TIFF_PAGES} pages per file. Upload only the pages "
-                                       "you need.")
+                    raise ExtractError(f"{label} has more than {MAX_TIFF_PAGES} pages, and the app reads at "
+                                       "most that many per file. Upload only the pages you need.")
             limit = MAX_PIXELS if frames == 1 else MAX_PAGE_PIXELS
             out = []
             for index in range(frames):
