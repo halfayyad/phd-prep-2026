@@ -26,8 +26,9 @@ import cv2
 import werkzeug.serving
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
-from hwlib import __version__, extract, render
+from hwlib import __version__, extract, freeform, loader, render
 from hwlib.charset import PALETTE, TEMPLATE_CHARS
+from hwlib.imageops import ExtractError
 from hwlib.profile import NAME_RE, Profile, list_profiles, read_grey
 from hwlib.template import build_template_pdf
 
@@ -210,8 +211,8 @@ def _uploaded_images():
     images = []
     for f in files:
         try:
-            images += extract.load_images(f.read(), f.filename or "")
-        except extract.ExtractError as exc:
+            images += loader.load_images(f.read(), f.filename or "")
+        except ExtractError as exc:
             abort(400, str(exc))
         except Exception:
             abort(400, f"Could not read '{f.filename}'.")
@@ -231,8 +232,8 @@ def upload_freeform():
     glyphs = []
     for img in _uploaded_images():
         try:
-            found = extract.segment_freeform(img)
-        except extract.ExtractError as exc:
+            found = freeform.segment_freeform(img)
+        except ExtractError as exc:
             abort(400, str(exc))
         offset = (max(g["line"] for g in glyphs) + 1) if glyphs else 0
         for g in found:
@@ -269,7 +270,7 @@ def save_freeform(name):
     for key, value in (body.get("labels") or {}).items():
         if isinstance(value, str) and len(value.strip()) == 1 and str(key).isdigit():
             labels[int(key)] = value.strip()
-    result = extract.add_freeform_glyphs(prof, glyphs, labels)
+    result = freeform.add_freeform_glyphs(prof, glyphs, labels)
     result["profile"] = _summary(prof)
     return jsonify(result)
 
