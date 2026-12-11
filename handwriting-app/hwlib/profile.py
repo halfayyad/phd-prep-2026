@@ -153,7 +153,12 @@ class Profile:
                 self._by_char.setdefault(g["char"], []).append(g)
         for c in candidates(ch):
             if c in self._by_char:
-                return self._by_char[c]
+                found = self._by_char[c]
+                # A stand-in (a letter put together from other strokes, for a
+                # letter the writer's sample did not contain) gives way as soon
+                # as a real sample of the letter has been added.
+                real = [g for g in found if g.get("source") != "standin"]
+                return real or found
         return []
 
     def mask(self, gid):
@@ -211,7 +216,7 @@ def _clean_glyph(g):
         return None
     if not (isinstance(char, str) and len(char) == 1 and char.isprintable() and not char.isspace()):
         return None
-    out = {"id": gid, "char": char, "source": g.get("source") if g.get("source") in ("template", "freeform") else "freeform"}
+    out = {"id": gid, "char": char, "source": g.get("source") if g.get("source") in ("template", "freeform", "standin") else "freeform"}
     for key, low, high in (("asc", -3.0, 6.0), ("desc", -3.0, 6.0), ("w", 0.005, 12.0), ("stroke", 0.0, 3.0)):
         v = g.get(key)
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not low <= v <= high:

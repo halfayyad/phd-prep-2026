@@ -39,6 +39,7 @@ async function loadProfiles(select) {
   sel.replaceChildren(...list.map((p) => new Option(`${p.name} (${p.chars} characters)`, p.name)));
   sel.hidden = list.length === 0;
   if (select && list.some((p) => p.name === select)) sel.value = select;
+  else if (list.length) sel.value = list.reduce((a, b) => (b.glyphs > a.glyphs ? b : a)).name;   // the fullest one
   current = list.length ? sel.value : null;
   await showProfile();
 }
@@ -56,11 +57,16 @@ async function showProfile() {
     : "This profile is empty. Add your handwriting below.");
   $("missing").textContent = p.missing.length
     ? `Not yet written (kept typeset if they occur): ${p.missing.join(" ")}` : "";
+  $("standins").textContent = (p.standins || []).length
+    ? `Stand-ins, put together from your other letters because your sample had none: ${p.standins.join(" ")}. ` +
+      "Write them on the template sheet and upload it, and your own take their place."
+    : "";
   const grid = $("glyph-grid");
   const items = p.items.slice().sort((a, b) => a.char.localeCompare(b.char));
   grid.replaceChildren(...items.map((g) => {
     const tile = document.createElement("div");
-    tile.className = "glyph";
+    tile.className = g.source === "standin" ? "glyph standin" : "glyph";
+    if (g.source === "standin") tile.title = "A stand-in: put together from your other letters";
     const ch = document.createElement("span");
     ch.className = "ch"; ch.textContent = g.char;
     const img = new Image();

@@ -78,8 +78,11 @@ def _png(mask):
 def _summary(prof):
     have = set(prof.chars())
     wanted = list(dict.fromkeys(TEMPLATE_CHARS))
+    real = {g["char"] for g in prof.glyphs if g.get("source") != "standin"}
     return {"name": prof.name, "glyphs": len(prof.glyphs), "chars": len(have),
-            "missing": [c for c in wanted if c not in have]}
+            "missing": [c for c in wanted if c not in have],
+            # letters the sample did not contain, put together from other strokes
+            "standins": sorted(have - real)}
 
 
 @app.errorhandler(400)

@@ -67,6 +67,8 @@ Both ways add to the same profile, and you can remove any bad sample from the pr
 
 **A profile as a file.** "Save this profile to a file" (step 1) gives one ZIP file holding the whole profile: a copy to keep, or to take to another computer. "Load a profile from a file" adds such a file as a new profile; it never replaces one you have. The installer does the same for profiles found in a `data/profiles` folder next to it, so a ready-made profile can be delivered together with the app. Pages waiting to be labelled belong to the profile they were uploaded for: switching to another profile sets them aside.
 
+**Stand-ins.** A profile can hold stand-ins: letters put together from the writer's other strokes, for letters their sample did not contain. They are marked with a dashed border in the list of characters, and the app stops using a stand-in as soon as the profile has a real sample of that letter.
+
 What the app tells you when a file is not what it expects:
 
 - **The template, but unreadable** (a corner square cut off or covered, a blurred or very small picture, faint pencil, a curled sheet): the report says what to change. If the app is wrong and the picture is a page of your own writing, the button under the report reads it as that.

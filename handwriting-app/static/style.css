@@ -62,6 +62,7 @@ summary { cursor: pointer; font-weight: 600; }
 .glyph { position: relative; background: #fff; border: 1px solid var(--line); border-radius: 6px;
          height: 74px; display: grid; place-items: center; padding: 14px 4px 4px; }
 .glyph img { max-width: 100%; max-height: 50px; }
+.glyph.standin { border-style: dashed; background: #fffbea; }
 .glyph .ch { position: absolute; top: 1px; left: 5px; font-size: .78rem; color: #5f6878; }
 .glyph button { position: absolute; top: 1px; right: 1px; padding: 0 5px; line-height: 1.2; font-size: .8rem;
                 background: transparent; color: #b3261e; border: 0; }
