@@ -50,6 +50,11 @@ _DRAWING_FONTS = ("LINE", "LCIRCLE", "LASY")
 _BLACKBOARD = {"C": "ℂ", "H": "ℍ", "N": "ℕ", "P": "ℙ", "Q": "ℚ", "R": "ℝ", "Z": "ℤ"}
 LETTER_GAP = 0.07                 # em between the letters of a handwritten word, before narrowing
 WORD_INSET = 0.05                 # em a handwritten word keeps inside the typeset one, on each side
+LEAST_NARROWING = 0.5             # a word narrowed more than this borrows a little room beside it
+
+# Accents TeX sets as glyphs of their own over a letter (or, the cedilla, under it).
+_ACCENTS = set("´`¨ˆ˜¯˘ˇ˙˚˝¸\u20d7")
+_BARS = set("|∣‖∥")
 
 
 def _pixmap(page, zoom):
@@ -139,11 +144,20 @@ class _Canvas:
         scaling made much wider than ``pen`` pixels are thinned back.
         """
         w, h = max(1, int(round(w))), max(1, int(round(h)))
+        src = stroke * mask.shape[0]                        # stroke width in mask pixels
+        if stroke and pen:
+            # Squeezed sideways, a letter keeps the weight of its upright
+            # strokes, as it does when a hand writes it narrower.
+            grow = int(round(min(src * h / mask.shape[0], 1.25 * pen) * mask.shape[1] / w - src))
+            if grow > 0:
+                mask = cv2.dilate(mask, np.ones((1, grow + 1), np.uint8))
+                src_x = src + grow
+            else:
+                src_x = src
         interp = cv2.INTER_AREA if w < mask.shape[1] else cv2.INTER_LINEAR
         img = cv2.resize(mask, (w, h), interpolation=interp)
         if stroke and pen:
-            src = stroke * mask.shape[0]                    # stroke width in mask pixels
-            kx = int(round(0.8 * (src * w / mask.shape[1] - 1.25 * pen)))
+            kx = int(round(0.8 * (src_x * w / mask.shape[1] - 1.25 * pen)))
             ky = int(round(0.8 * (src * h / mask.shape[0] - 1.25 * pen)))
             if kx > 0 or ky > 0:
                 img = cv2.erode(img, np.ones((max(ky, 0) + 1, max(kx, 0) + 1), np.uint8))
@@ -362,10 +376,11 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
         last[ch] = g["id"]
         return g
 
-    def draw(g, cx, top, gw, gh, jitter=1.0):
+    def draw(g, cx, top, gw, gh, jitter=1.0, mirror=False):
         s = 1 + rng.gauss(0, 0.035 * mess * jitter)
         em = min(gh / max(g["asc"] + g["desc"], 1e-6), 1.5 * typical)
-        canvas.glyph(profile.mask(g["id"]),
+        mask = profile.mask(g["id"])
+        canvas.glyph(np.ascontiguousarray(mask[:, ::-1]) if mirror else mask,
                      cx + rng.gauss(0, 0.018 * mess * jitter) * em,
                      top + (1 - s) * gh / 2 + rng.gauss(0, 0.022 * mess * jitter) * em,
                      gw * s, gh * s, angle=rng.gauss(0, 1.8 * mess * jitter),
@@ -391,21 +406,17 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
             mark = pick(_MARKS[nfd[1]]) if base else None
             if not (base and mark):
                 return keep_typeset(job)
-            bw, bh = base["w"] * ppem, (base["asc"] + base["desc"]) * ppem
-            f = min(1.0, 1.2 * iw / bw)
-            top = job["y"] - base["asc"] * ppem * f ** 0.5
-            draw(base, cx, top, bw * f, bh * f ** 0.5)
-            mw = min(mark["w"] * ppem, 0.6 * bw * f)
-            mh = min(mw * (mark["asc"] + mark["desc"]) / mark["w"], 0.3 * ppem)
-            draw(mark, cx + 0.05 * ppem, min(top - 0.06 * ppem, y0 + mh) - mh, mw, mh)
-            return None
+            job["marks"] = [(mark, None, _MARKS[nfd[1]])]
+            return [base]              # written as part of its word, the mark over it
 
         if len(pieces) == 1:
             g = chosen[0]
             gw, gh = g["w"] * ppem, (g["asc"] + g["desc"]) * ppem
-            if job["fit"] == "box" or (ch in STRETCHY and ih > 1.3 * gh):
-                # tall delimiters and big operators fill the typeset box
-                w = min(gw * (ih / gh) ** 0.5, 1.5 * iw) if ih > iw else iw
+            big = "CMEX" in job["font"].upper()
+            if job["fit"] == "box" or (ch in STRETCHY and (ih > 1.3 * gh or big or ch in _BARS)):
+                # bars, tall delimiters and big operators fill the typeset box
+                most = max(1.5 * iw, 0.15 * ppem) if ch in _BARS else 1.5 * iw
+                w = min(gw * (ih / gh) ** 0.5, most) if ih > iw else iw
                 return draw(g, cx, y0, max(w, 2.0), max(ih, 2.0), jitter=0.4)
             if ch in FIT_WIDTH:
                 gh *= min(1.0, max(0.6, iw / gw))
@@ -426,6 +437,33 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
         gl = float((x0 - boxes[left, 2]).min()) if left.any() else far
         gr = float((boxes[right, 0] - x1).min()) if right.any() else far
         return min(max(gl, 0.0), far), min(max(gr, 0.0), far)
+
+    def write_mark(mark, acc, want, base, bx0, bx1, btop, bbot):
+        """Draw the accent ``want`` with the sample ``mark`` over (or under)
+        the letter typeset as job ``base`` and written across bx0..bx1,
+        btop..bbot.  ``acc`` is the typeset accent, or None when letter and
+        accent were one glyph."""
+        ppem = base["ppem"]
+        mirror = want == "`" and mark["char"] != "`"          # an apostrophe, turned into a grave accent
+        nw, nh = mark["w"] * ppem, (mark["asc"] + mark["desc"]) * ppem
+        x0, y0, x1, y1 = base["box"]
+        if acc is None:
+            mw = min(nw, 0.6 * (bx1 - bx0))
+            mh = min(mw * nh / max(nw, 1e-6), 0.3 * ppem)
+            draw(mark, (bx0 + bx1) / 2 + 0.05 * ppem, min(btop - 0.06 * ppem, y0 + mh) - mh, mw, mh,
+                 mirror=mirror)
+            return
+        ax0, ay0, ax1, ay1 = acc["box"]
+        mw = min(nw, max(1.25 * (ax1 - ax0), 0.15 * ppem))
+        mh = min(mw * nh / max(nw, 1e-6), max(1.3 * (ay1 - ay0), 0.12 * ppem), 0.3 * ppem)
+        # it keeps its place over the letter: a little to the right on a slanted one
+        cx = (bx0 + bx1) / 2 + (ax0 + ax1) / 2 - (x0 + x1) / 2
+        if ay1 <= y0 + 0.25 * (y1 - y0):
+            gap = min(max(y0 - ay1, 0.04 * ppem), 0.15 * ppem)
+            top = min(btop - gap, ay1) - mh
+        else:
+            top = max(bbot - 0.03 * ppem, ay0)                 # a cedilla hangs from the letter
+        draw(mark, cx, top, mw, mh, jitter=0.5, mirror=mirror)
 
     def write_word(word):
         """Write the letters of one word one after the other, the way a hand
@@ -452,19 +490,41 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
                 units.append((j, g, len(chosen), min(g["w"] * j["ppem"], 1.6 * share + 0.1 * j["ppem"])))
         gap = LETTER_GAP * ppem
         natural = sum(u[3] for u in units) + gap * (len(units) - 1)
+        need = LEAST_NARROWING * natural - (right - left)
+        if need > 0:
+            # A lone narrow letter, such as an I: take up to a quarter of
+            # the free space on either side.
+            el = min(need / 2, gl / 4)
+            er = min(need - el, gr / 4)
+            el = min(need - er, gl / 4)
+            left, right = left - el, right + er
         f = min(1.0, (right - left) / max(natural, 1e-6))
-        fv = f ** 0.5                               # narrowing shows less when the height gives a little too
+        # Narrowing shows less when the height gives a little too; a letter
+        # on its own keeps its height, which is what it is read by.
+        fv = f ** 0.5 if len(units) > 1 else 1.0
         x = (left + right) / 2 - natural * f / 2
+        drawn = {}
         for j, g, pieces, w in units:
             gw = w * f
-            gh = (g["asc"] + g["desc"]) * j["ppem"] * fv
-            top = j["y"] - g["asc"] * j["ppem"] * fv
+            nh = (g["asc"] + g["desc"]) * j["ppem"]
             jy0, jy1 = j["box"][1], j["box"][3]
-            # hyphens, dots and other raised or lowered marks: follow the typeset position
-            if pieces == 1 and abs((top + gh / 2) - (jy0 + jy1) / 2) > 0.3 * j["ppem"]:
+            if pieces == 1 and j["char"] in STRETCHY:
+                # a bracket reaches round what it holds: as tall as the typeset one, or a little more
+                gh = min(max(nh, jy1 - jy0), 1.15 * (jy1 - jy0))
                 top = (jy0 + jy1) / 2 - gh / 2
+            else:
+                gh = nh * fv
+                top = j["y"] - g["asc"] * j["ppem"] * fv
+                # hyphens, dots and other raised or lowered marks: follow the typeset position
+                if pieces == 1 and (j["char"] == "-" or abs((top + gh / 2) - (jy0 + jy1) / 2) > 0.3 * j["ppem"]):
+                    top = (jy0 + jy1) / 2 - gh / 2
             draw(g, x + gw / 2, top, gw, gh)
+            b = drawn.setdefault(id(j), [j, x, x + gw, top, top + gh])
+            b[1:] = [min(b[1], x), max(b[2], x + gw), min(b[3], top), max(b[4], top + gh)]
             x += gw + gap * f
+        for j, bx0, bx1, btop, bbot in drawn.values():
+            for mark, acc, want in j.get("marks", ()):
+                write_mark(mark, acc, want, j, bx0, bx1, btop, bbot)
 
     def joins(prev, job):
         """Whether ``job`` continues the word that ``prev`` ends: the same line
@@ -474,17 +534,49 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
                 and job["x"] - (prev["x"] + prev["adv"]) < 0.12 * ppem
                 and -0.3 * ppem < job["box"][0] - prev["box"][2] < 0.3 * ppem)
 
-    word = []
-    skip = False
-    for i, job in enumerate(jobs):
-        if skip:
-            skip = False
+    def accent_on(acc, base):
+        """Whether ``acc`` is an accent TeX set over (or under) ``base``."""
+        if acc["char"] not in _ACCENTS or not base["char"] or base.get("partner"):
+            return False
+        ppem = base["ppem"]
+        x0, y0, x1, y1 = base["box"]
+        middle, q = (acc["box"][0] + acc["box"][2]) / 2, 0.25 * (y1 - y0)
+        return (abs(acc["ppem"] - ppem) < 0.03 * ppem and x0 - 0.1 * ppem <= middle <= x1 + 0.1 * ppem
+                and (acc["box"][3] <= y0 + q or acc["box"][1] >= y1 - q))
+
+    # TeX sets most accents just before their letter; take the letter first,
+    # so that the word goes on through it and the accent can follow it.
+    order = list(range(len(jobs)))
+    k = 0
+    while k + 1 < len(order):
+        if accent_on(jobs[order[k]], jobs[order[k + 1]]):
+            order[k], order[k + 1] = order[k + 1], order[k]
+            k += 1
+        k += 1
+
+    word, skip, prev = [], None, None
+    for i in order:
+        job, before, prev = jobs[i], prev, i
+        if i == skip:
+            continue
+        if before is not None and accent_on(job, jobs[before]):
+            if word and word[-1][0] == before:
+                mark = pick(job["char"])
+                if mark:
+                    word[-1][1].setdefault("marks", []).append((mark, job, job["char"]))
+                else:
+                    keep_typeset(job)
+                continue
+            # its letter was not written by hand: the accent goes on its own
+            chosen = write(job)
+            if chosen is not None:
+                write_word([(i, job, chosen)])
             continue
         partner = job.get("partner")
         if partner and profile.variants(partner[0]):
             # ≠, ↦ and friends exist as single handwritten symbols
             job = dict(job, char=partner[0], box=partner[1], adv=partner[2], fit=None)
-            skip = True
+            skip = i + 1
         chosen = write(job)
         if word and (chosen is None or not joins(word[-1][1], job)):
             write_word(word)

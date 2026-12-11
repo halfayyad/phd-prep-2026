@@ -171,7 +171,7 @@ def _copy_builtin(name, src, target):
         if not wanted <= set(os.listdir(os.path.join(tmp, "glyphs"))):
             raise OSError("the copy is missing pictures")
         entry = {k: v for k, v in (meta.get("builtin") or {}).items() if k != "withdrawn"}
-        meta["builtin"] = dict(entry, name=name)
+        meta["builtin"] = dict(entry, name=name, checked=CHECKED)    # it holds no labels of the user's yet
         with open(meta_path, "w", encoding="utf-8") as fh:
             json.dump(meta, fh, ensure_ascii=False)
         if os.path.isdir(dst) and not os.path.exists(os.path.join(dst, "glyphs.json")):
@@ -185,17 +185,18 @@ def _copy_builtin(name, src, target):
     return True
 
 
-# Copies made before this release of the built-in handwriting hold samples the
-# user labelled by hand on the very pages it was made from, under guesses the
-# app pre-filled; many of those were wrong.  See _update_builtin.
-SET_ASIDE_BEFORE = 4
+# Copies that versions before 1.5.0 looked after can hold samples the user
+# labelled on pages of ordinary writing under guesses the app pre-filled, and
+# many of those were wrong.  A copy that this version has made or looked
+# through says so with "checked": see _update_builtin.
+CHECKED = 1
 
 
 def _builtin_entry(new, name, release):
     """The "builtin" entry of a copy: what the built-in profile says of itself,
     less the list of samples it no longer has."""
     entry = {k: v for k, v in (new.builtin or {}).items() if k != "withdrawn"}
-    return dict(entry, release=release, name=name)
+    return dict(entry, release=release, name=name, checked=CHECKED)
 
 
 def _update_builtin(target, name):
@@ -206,18 +207,21 @@ def _update_builtin(target, name):
 
     Samples that are taken out are set aside (kept in the profile's file, no
     longer used), not deleted: the built-in samples that read as another
-    character, and, in copies made before release SET_ASIDE_BEFORE, the
-    samples the user labelled on pages of ordinary writing.  Those pages were
-    the very pages it was made from, so they add nothing, and the app's
-    guesses that the user confirmed on them were often wrong: half an E
+    character, and, once, in a copy that versions before 1.5.0 looked after,
+    the samples the user labelled on pages of ordinary writing.  Those were
+    mostly the very pages it was made from, so they add nothing, and the
+    app's guesses that the user confirmed on them were often wrong: half an E
     became an "E", a B became a "b", a smudge became a "*".  Samples from the
-    template sheet, whose labels are certain, stay."""
+    template sheet, whose labels are certain, stay, and so do the user's own
+    samples of a character whose built-in samples the user removed."""
     new = Profile(BUILTIN, name)
     release = (new.builtin or {}).get("release", 1)
     prof = Profile(PROFILES, target)
     mine = (prof.builtin or {}).get("release", 1)
+    checked = (prof.builtin or {}).get("checked")
+    checked = checked if isinstance(checked, int) and not isinstance(checked, bool) else 0
     known = pages.read(prof.pages_path)                     # fingerprints of an older kind are left out
-    if mine >= release and prof.builtin and (known or not os.path.exists(new.pages_path)):
+    if mine >= release and checked >= CHECKED and (known or not os.path.exists(new.pages_path)):
         return                                              # up to date
     have = {g["id"] for g in prof.glyphs}
     added = 0
@@ -230,18 +234,23 @@ def _update_builtin(target, name):
                 continue
             prof.glyphs.append(dict(g))
             added += 1
-    gone = (new.builtin or {}).get("withdrawn") or {}
+    gone = (new.builtin or {}).get("withdrawn")
+    gone = gone if isinstance(gone, dict) else {}
     withdrawn = {gid for gid, r in gone.items() if isinstance(r, int) and r > mine}
     since = {g["id"]: g.get("since", 1) for g in new.glyphs}
+    labelled = set()
+    if checked < CHECKED:
+        labelled = {g["id"] for g in prof.glyphs
+                    if g.get("source") == "freeform" and "since" not in g
+                    and g["id"] not in since and g["id"] not in gone}
+    out = withdrawn | labelled
+    # where the user removed the samples that came with the app, their own stay
+    left = {g["char"] for g in prof.glyphs if g["id"] not in out}
+    came = {g["char"] for g in new.glyphs}
+    out -= {g["id"] for g in prof.glyphs if g["id"] in labelled and g["char"] in came and g["char"] not in left}
 
-    def stale(g):
-        if g["id"] in withdrawn:
-            return True
-        return (mine < SET_ASIDE_BEFORE and g["id"] not in since and g["id"] not in gone
-                and g.get("source") == "freeform" and "since" not in g)
-
-    aside = [dict(g, aside=release) for g in prof.glyphs if stale(g)]
-    prof.glyphs = [g for g in prof.glyphs if not stale(g)]
+    aside = [dict(g, aside=release) for g in prof.glyphs if g["id"] in out]
+    prof.glyphs = [g for g in prof.glyphs if g["id"] not in out]
     prof.aside += aside
     for g in prof.glyphs:
         if g["id"] in since and "since" not in g:

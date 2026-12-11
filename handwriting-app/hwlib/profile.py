@@ -257,7 +257,7 @@ def _clean_builtin(b):
     if not isinstance(b, dict):
         return None
     out = {}
-    for key in ("release", "pages"):
+    for key in ("release", "pages", "checked"):
         v = b.get(key)
         if isinstance(v, int) and not isinstance(v, bool) and 0 < v < 100000:
             out[key] = v
