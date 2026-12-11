@@ -368,13 +368,28 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
         counts["kept"] += 1
         counts["missing"][key] = counts["missing"].get(key, 0) + 1
 
+    usual = {}
+
     def pick(ch):
         var = profile.variants(ch)
         if not var:
             return None
         g = rng.choice([g for g in var if g["id"] != last.get(ch)] or var)
         last[ch] = g["id"]
-        return g
+        # One sample written larger or smaller than the others of its
+        # character is brought to their usual size, so that it does not stand
+        # out: by its height, or by its width for flat marks such as a dash.
+        if ch not in usual:
+            mh = float(np.median([v["asc"] + v["desc"] for v in var]))
+            mw = float(np.median([v["w"] for v in var]))
+            usual[ch] = None if max(mh, mw) < 0.15 else ("h", mh) if mh >= 0.6 * mw else ("w", mw)
+        if usual[ch] is None:
+            return g                                        # dots and commas: small anyway
+        by, size = usual[ch]
+        k = min(max(size / max(g["asc"] + g["desc"] if by == "h" else g["w"], 1e-6), 0.75), 1.33)
+        if abs(k - 1) < 0.02:
+            return g
+        return dict(g, asc=g["asc"] * k, desc=g["desc"] * k, w=g["w"] * k, stroke=g["stroke"] * k)
 
     def draw(g, cx, top, gw, gh, jitter=1.0, mirror=False):
         s = 1 + rng.gauss(0, 0.035 * mess * jitter)
@@ -465,11 +480,11 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
             top = max(bbot - 0.03 * ppem, ay0)                 # a cedilla hangs from the letter
         draw(mark, cx, top, mw, mh, jitter=0.5, mirror=mirror)
 
-    def write_word(word):
-        """Write the letters of one word one after the other, the way a hand
-        does, and narrow the word as a whole until it fits the space the
-        typeset word took.  Each letter keeps its own shape, and the spaces
-        between words stay as wide as LaTeX made them."""
+    def plan_word(word):
+        """Where a word goes: the space it may take, and how much its letters,
+        at their own width, have to be narrowed to fit there.  Handwriting is
+        wider than type: narrowing whole words keeps the spaces between them
+        as wide as LaTeX made them."""
         ppem = word[0][1]["ppem"]
         x0 = min(j["box"][0] for _, j, _ in word)
         x1 = max(j["box"][2] for _, j, _ in word)
@@ -498,13 +513,16 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
             er = min(need - el, gr / 4)
             el = min(need - er, gl / 4)
             left, right = left - el, right + er
-        f = min(1.0, (right - left) / max(natural, 1e-6))
-        # Narrowing shows less when the height gives a little too; a letter
-        # on its own keeps its height, which is what it is read by.
-        fv = f ** 0.5 if len(units) > 1 else 1.0
-        x = (left + right) / 2 - natural * f / 2
+        return {"units": units, "left": left, "right": right, "natural": natural, "gap": gap,
+                "f": min(1.0, (right - left) / max(natural, 1e-6))}
+
+    def write_word(plan, f):
+        """Write the letters of a word one after the other, the way a hand
+        does, narrowed by ``f``.  Only the width gives: every letter keeps its
+        height, so that all words are written at one size."""
+        x = (plan["left"] + plan["right"]) / 2 - plan["natural"] * f / 2
         drawn = {}
-        for j, g, pieces, w in units:
+        for j, g, pieces, w in plan["units"]:
             gw = w * f
             nh = (g["asc"] + g["desc"]) * j["ppem"]
             jy0, jy1 = j["box"][1], j["box"][3]
@@ -513,15 +531,14 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
                 gh = min(max(nh, jy1 - jy0), 1.15 * (jy1 - jy0))
                 top = (jy0 + jy1) / 2 - gh / 2
             else:
-                gh = nh * fv
-                top = j["y"] - g["asc"] * j["ppem"] * fv
+                gh, top = nh, j["y"] - g["asc"] * j["ppem"]
                 # hyphens, dots and other raised or lowered marks: follow the typeset position
                 if pieces == 1 and (j["char"] == "-" or abs((top + gh / 2) - (jy0 + jy1) / 2) > 0.3 * j["ppem"]):
                     top = (jy0 + jy1) / 2 - gh / 2
             draw(g, x + gw / 2, top, gw, gh)
             b = drawn.setdefault(id(j), [j, x, x + gw, top, top + gh])
             b[1:] = [min(b[1], x), max(b[2], x + gw), min(b[3], top), max(b[4], top + gh)]
-            x += gw + gap * f
+            x += gw + plan["gap"] * f
         for j, bx0, bx1, btop, bbot in drawn.values():
             for mark, acc, want in j.get("marks", ()):
                 write_mark(mark, acc, want, j, bx0, bx1, btop, bbot)
@@ -554,7 +571,7 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
             k += 1
         k += 1
 
-    word, skip, prev = [], None, None
+    words, word, skip, prev = [], [], None, None
     for i in order:
         job, before, prev = jobs[i], prev, i
         if i == skip:
@@ -570,7 +587,7 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
             # its letter was not written by hand: the accent goes on its own
             chosen = write(job)
             if chosen is not None:
-                write_word([(i, job, chosen)])
+                words.append([(i, job, chosen)])
             continue
         partner = job.get("partner")
         if partner and profile.variants(partner[0]):
@@ -579,12 +596,21 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
             skip = i + 1
         chosen = write(job)
         if word and (chosen is None or not joins(word[-1][1], job)):
-            write_word(word)
+            words.append(word)
             word = []
         if chosen is not None:
             word.append((i, job, chosen))
     if word:
-        write_word(word)
+        words.append(word)
+
+    # Every word on the page is narrowed at least as much as a typical one, so
+    # that letters are as wide in one word as in the next; only words with
+    # less room than that are narrowed further.
+    plans = [plan_word(w) for w in words]
+    fs = [p["f"] for p in plans if len(p["units"]) > 1]
+    common = float(np.median(fs)) if fs else 1.0
+    for p in plans:
+        write_word(p, min(p["f"], common))
 
     # Rules are redrawn freehand; everything else that is not text
     # (figures, images, shading) is kept as it was.
