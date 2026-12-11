@@ -116,6 +116,14 @@
         <option value="300">High</option>
       </select>
     </label>
+    <label>Page size
+      <select id="opt-page">
+        <option value="auto" selected>Automatic</option>
+        <option value="letter">Letter</option>
+        <option value="a4">A4</option>
+        <option value="same">As in the PDF</option>
+      </select>
+    </label>
   </div>
   <div class="row">
     <button id="convert">Convert to handwriting</button>
@@ -123,6 +131,99 @@
   </div>
   <p id="convert-status" class="muted" role="status"></p>
   <iframe id="preview" title="Converted PDF preview" hidden></iframe>
+  <details id="size-help">
+    <summary>Writing size: how to write larger, for example at 30pt</summary>
+    <p class="muted">The app writes each word where LaTeX put it, so the writing is as large as your
+      LaTeX text. To write larger, let LaTeX lay your text out on a small page: the app then writes
+      that page on a full sheet. Paste these lines into your LaTeX file just before
+      <code>\begin{document}</code>, compile it again, and convert the new PDF here.</p>
+    <div class="row options">
+      <label>Your LaTeX text is
+        <select id="size-base">
+          <option value="10">10pt</option>
+          <option value="10.95" selected>11pt</option>
+          <option value="11.95">12pt</option>
+        </select>
+      </label>
+      <label>Write at <input id="size-target" type="number" min="12" max="48" step="1" value="30"> pt</label>
+      <label>on
+        <select id="size-sheet">
+          <option value="letter">Letter</option>
+          <option value="a4">A4</option>
+        </select>
+      </label>
+      <label>with margins of
+        <select id="size-margin">
+          <option value="1">1 inch</option>
+          <option value="0.75">¾ inch</option>
+          <option value="0.5">½ inch</option>
+        </select>
+      </label>
+    </div>
+    <pre id="size-snippet"></pre>
+    <div class="row">
+      <button type="button" class="secondary" id="size-copy">Copy these lines</button>
+      <span id="size-note" class="muted" role="status"></span>
+    </div>
+  </details>
+</section>
+
+<section id="step-solve" hidden>
+  <h2><span class="num">4</span> Solve questions and write the answers</h2>
+  <p class="muted">Claude solves your questions in LaTeX, and the app writes the answers in your
+    handwriting, with the ink, paper and page size chosen above.</p>
+  <div class="way">
+    <p id="claude-status"></p>
+    <details id="claude-key-box">
+      <summary>Claude access</summary>
+      <p class="muted">Solving uses Claude through an Anthropic API account. It is separate from a Claude
+        subscription and paid by use. Sign in at
+        <a href="https://platform.claude.com" target="_blank" rel="noopener">platform.claude.com</a>,
+        add credit under Billing, create a key under API keys, and paste it here. The key is kept
+        on this computer only.</p>
+      <p class="muted">If you have signed in with Anthropic's <code>ant</code> command-line tool
+        (<code>ant auth login</code>), you need no key: the app uses that sign-in.</p>
+      <div class="row">
+        <input type="password" id="claude-key" placeholder="sk-ant-…" autocomplete="off" spellcheck="false" size="36">
+        <button id="claude-key-save">Save key</button>
+        <button id="claude-key-remove" class="secondary" hidden>Remove the saved key</button>
+      </div>
+      <p id="claude-key-status" class="muted" role="status"></p>
+    </details>
+    <div class="row">
+      <span id="latex-status" class="muted"></span>
+      <button id="latex-get" class="secondary" hidden>Download LaTeX now</button>
+    </div>
+  </div>
+  <div class="row">
+    <label>Questions: <input type="file" id="questions-file" multiple
+      accept="application/pdf,image/png,image/jpeg,image/webp,.txt,.tex,.md"></label>
+  </div>
+  <textarea id="questions-text" rows="4" placeholder="Or type or paste the questions here"></textarea>
+  <div class="row options">
+    <label>Writing size <input type="number" id="solve-size" min="12" max="48" step="1" value="30"> pt</label>
+    <label><input type="checkbox" id="solve-copy"> Copy each question above its answer</label>
+  </div>
+  <div class="row">
+    <button id="solve">Solve and write by hand</button>
+    <button id="solve-stop" class="secondary" hidden>Stop</button>
+  </div>
+  <p id="solve-status" role="status"></p>
+  <div id="solve-result" hidden>
+    <div class="row">
+      <a id="solve-get-hand" class="button" hidden>Download the handwritten answers</a>
+      <a id="solve-get-typeset" hidden>Typeset PDF</a>
+      <a id="solve-get-tex" hidden>LaTeX file</a>
+    </div>
+    <iframe id="solve-preview" title="Handwritten answers" hidden></iframe>
+    <details id="solve-edit">
+      <summary>Correct the answers and write them again</summary>
+      <p class="muted">Change the LaTeX here and press the button: the answers are typeset and written
+        out again. Claude is not asked again, so this costs nothing.</p>
+      <textarea id="solve-body" rows="16" spellcheck="false"></textarea>
+      <div class="row"><button id="solve-retypeset">Typeset and write again</button></div>
+    </details>
+  </div>
 </section>
 
 </main>

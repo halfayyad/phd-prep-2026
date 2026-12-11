@@ -6,6 +6,8 @@ A small local web app that rewrites a LaTeX-generated PDF in your own handwritin
 2. Upload a PDF produced by LaTeX.
 3. Download the same pages, written by hand: text, inline and display mathematics, fractions, limits, matrices and tables keep their layout.
 
+It can also have Claude solve a set of questions in LaTeX and write the answers in your handwriting (see [Solving questions](#solving-questions)).
+
 ## Run it
 
 ### Linux and macOS
@@ -53,7 +55,7 @@ py -m venv .venv
 .venv\Scripts\python app.py --open
 ```
 
-Everything runs on your machine; nothing is uploaded anywhere. Profiles are stored in `handwriting-app/data/` (git-ignored); the installed Windows app keeps them in the `data` folder of its own folder. Set `HW_PORT`, `HW_HOST` or `HW_DATA` to change the port, bind address or storage folder.
+Everything runs on your machine, and nothing is uploaded anywhere, except the questions you ask Claude to solve (step 4), which go to Anthropic. Profiles are stored in `handwriting-app/data/` (git-ignored); the installed Windows app keeps them in the `data` folder of its own folder. Set `HW_PORT`, `HW_HOST`, `HW_DATA` or `HW_TEX` to change the port, bind address, storage folder or the folder LaTeX is downloaded into.
 
 ## Giving it your handwriting
 
@@ -84,7 +86,7 @@ The readers have been tried on simulated photos and scans only (tilted, shadowed
 ## How the conversion works
 
 - Each PDF page is read with MuPDF, which reports every glyph LaTeX placed: its character, font size, baseline and the exact box of its outline.
-- A handwritten sample of that character is drawn at the same baseline and size, with small random changes in size, slant and position, alternating between your samples.
+- A handwritten sample of that character is drawn at the same baseline and size, with small random changes in size, slant and position, alternating between your samples. Samples are first brought to one size per character (pages photographed at different distances give samples of different sizes), and the words of a page are narrowed by one common amount where they can be, so that all the words come out the same size.
 - Each word is written as a whole: its letters one after the other, a little apart, and the word narrowed as a whole until it fits a little inside the space LaTeX gave it. Handwriting is wider than type, so this is what keeps the spaces between words open: a word never runs into the next one. A letter narrowed a lot keeps the weight of its strokes, and a letter on its own (an "I") keeps its height and may take a little of the space beside it.
 - Accents TeX sets as separate glyphs (`\'e`, `` \`a ``, `\^o`, `\=x`, `\vec{v}`...) are written over the handwritten letter, which stays part of its word. Brackets inside a line are written as tall as the typeset ones (or a little taller); vertical bars and `\big` brackets take the typeset height.
 - Symbols TeX assembles from parts are recognised and written as one symbol: tall brackets around matrices and `cases`, `≠`, `↦`, big operators, radicals, wide hats.
@@ -92,6 +94,29 @@ The readers have been tried on simulated photos and scans only (tilted, shadowed
 - A character with no sample in your profile is kept in its typeset shape (in ink colour), and the app tells you which ones those were.
 
 Output pages are images (150 to 300 dpi), so the text in the result is not selectable.
+
+## Writing size
+
+The app writes each word where LaTeX put it, so the writing is as large as the LaTeX text: 10 to 12pt in an ordinary document. To write larger, LaTeX lays the text out on a small page, and the app writes that page on a full sheet. Under "Writing size" in step 3 the app gives the lines to paste into the LaTeX file, just before `\begin{document}`, for the size, sheet and margins you choose. For 11pt text written at 30pt on Letter paper with 1-inch margins:
+
+```latex
+\usepackage{geometry}
+\geometry{paperwidth=3.102in, paperheight=4.015in, margin=0.365in}
+```
+
+Compile again and convert the new PDF. With "Page size: Automatic" the app sees the small pages and writes each on a Letter or A4 sheet (whichever is nearer in shape), and says how large the writing came out. About 5 words fit on a line at 30pt, so long equations need breaking over several lines. "As in the PDF" keeps the pages at their own size.
+
+## Solving questions
+
+Step 4 sends a set of questions to Claude (Claude Opus 5.5), which answers them in LaTeX; the app typesets the answers and writes them in your handwriting, at the size you choose (30pt unless changed), with the ink, paper and page size of step 3. Questions can be a PDF, pictures (JPG, PNG) or text, or typed in. You get three files: the handwritten PDF, the typeset PDF, and the LaTeX source. The LaTeX can be corrected in the app and written again, which does not ask Claude again and costs nothing.
+
+**Claude access.** Solving uses the Claude API, which is separate from a Claude subscription and paid by use, billed to an Anthropic Console account (platform.claude.com). The app finds a sign-in made with Anthropic's `ant` command-line tool (`ant auth login`) by itself. Without one, create an API key in the Console (under API keys, after adding credit under Billing) and paste it into "Claude access" in step 4: the app checks it with Anthropic and keeps it in its `data` folder (`claude.json`), on this computer only. A key set in `ANTHROPIC_API_KEY` is used too. Removing the app removes a saved key, even when you keep your handwriting.
+
+**What it costs.** Claude Opus 5.5 costs $4 per million tokens read and $20 per million written. A set of questions usually costs between $0.25 and $1 (longer and harder sets more); the app shows the cost of each set as it works. When LaTeX reports an error or a line too wide for the page, the app sends Claude the problem, up to three times, and adds those costs too.
+
+**If Claude declines.** Claude may decline some requests. The app asks Anthropic to try another model in that case (server-side fallbacks), and says so if the questions are still declined.
+
+**LaTeX.** Typesetting needs LaTeX. The app uses MiKTeX, TeX Live or TinyTeX if one is installed; otherwise it downloads TinyTeX (about 122 MB on Windows, 92 MB on macOS and 71 MB on Linux, once) into its `tex` folder the first time it is needed. Only the packages `amsmath`, `amssymb`, `amsthm` and `bm` are used, so the answers typeset with any of them. The app takes commands that read or write other files out of Claude's LaTeX, and runs LaTeX with shell commands off (TeX Live and TinyTeX are also told not to open files outside their own folders).
 
 ## Limits
 
@@ -127,6 +152,8 @@ writes simulated phone photos of a filled-in template and a page of ordinary wri
 | `hwlib/profile.py` | Stored glyphs and their metrics |
 | `hwlib/pages.py` | Fingerprints of the pages a profile was made from |
 | `hwlib/render.py` | PDF to handwritten PDF |
+| `hwlib/solve.py` | Asks Claude for answers in LaTeX, and for corrections |
+| `hwlib/tex.py` | Finds or downloads LaTeX, and typesets with it |
 | `hwlib/charset.py` | Character sets, aliases, stretch rules |
 | `static/` | Browser interface |
 | `builtin/` | A profile made for this copy's user, when there is one (not in the repository) |

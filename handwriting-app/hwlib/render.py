@@ -336,8 +336,12 @@ def _group(glyphs):
     return jobs
 
 
-def render_page(doc, index, profile, zoom, rng, mess, paper):
-    """Return (RGB page image, ink coverage, stats dict) for one page."""
+def render_page(doc, index, profile, zoom, rng, mess, paper, frame=None):
+    """Return (RGB page image, ink coverage, stats dict) for one page.
+
+    ``frame`` is (height, width, top, left) in pixels: the page is then laid
+    on a sheet of that size, at that place, with the paper drawn across the
+    whole sheet."""
     page = doc[index]
     full = _pixmap(page, zoom)
     background = _pixmap(_textless_copy(doc, index)[0], zoom)
@@ -623,12 +627,22 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
         canvas.hand_line((x0 * zoom, y0 * zoom), (x1 * zoom, y1 * zoom),
                          min(max(pen * 0.9, t), pen * 2.5), rng, mess)
 
-    out = np.minimum(_paper((H, W), paper, zoom), background)
     # Text lighter than what is behind it (white on a dark box) cannot be
     # written with a pen, so it stays as typeset.
     light = cv2.subtract(full_grey, back_grey) > 40
-    out[light] = full[light]
-    return out, canvas.ink, counts
+    if frame is None:
+        out = np.minimum(_paper((H, W), paper, zoom), background)
+        out[light] = full[light]
+        return out, canvas.ink, counts
+    FH, FW, top, left = frame
+    out = _paper((FH, FW), paper, zoom)
+    ink = np.zeros((FH, FW), np.uint8)
+    h, w = min(H, FH - top), min(W, FW - left)
+    area = out[top:top + h, left:left + w]
+    np.minimum(area, background[:h, :w], out=area)
+    area[light[:h, :w]] = full[:h, :w][light[:h, :w]]
+    ink[top:top + h, left:left + w] = canvas.ink[:h, :w]
+    return out, ink, counts
 
 
 def _apply_ink(image, ink, colour, rng_np):
@@ -644,8 +658,54 @@ def _apply_ink(image, ink, colour, rng_np):
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
+SHEETS = {"letter": (612.0, 792.0), "a4": (595.28, 841.89)}
+PAGE_SIZES = ("auto", "letter", "a4", "same")
+LEAST_ENLARGEMENT = 1.2           # "auto" enlarges a page only if it gets at least this much bigger
+
+
+def _sheet(width, height, page_size):
+    """Where a page of this size goes: (sheet width, sheet height, scale).
+
+    "same" keeps every page as it is, "letter" and "a4" fit every page to
+    that sheet, and "auto" enlarges pages much smaller than a sheet, which
+    is how LaTeX is made to write large: on a small page."""
+    if page_size not in SHEETS and page_size != "auto":
+        return width, height, 1.0
+    landscape = width > height
+    def fit(name):
+        sw, sh = SHEETS[name]
+        if landscape:
+            sw, sh = sh, sw
+        return sw, sh, min(sw / width, sh / height)
+    if page_size in SHEETS:
+        return fit(page_size)
+    # the sheet whose shape is nearer the page's
+    ratio = max(width, height) / max(min(width, height), 1e-6)
+    sw, sh, k = fit("a4" if abs(ratio - 841.89 / 595.28) < abs(ratio - 792 / 612) else "letter")
+    return (sw, sh, k) if k >= LEAST_ENLARGEMENT else (width, height, 1.0)
+
+
+def body_size(doc, pages=6):
+    """The size, in points, of most of the text in the first pages: the size
+    the document is set in (10.95 for an 11pt LaTeX document)."""
+    sizes = {}
+    for page in list(doc)[:pages]:
+        try:
+            blocks = page.get_text("dict")["blocks"]
+        except Exception:
+            continue
+        for b in blocks:
+            for line in b.get("lines", ()):
+                for span in line["spans"]:
+                    n = len(span["text"].strip())
+                    if n:
+                        key = round(span["size"], 1)
+                        sizes[key] = sizes.get(key, 0) + n
+    return max(sizes, key=sizes.get) if sizes else None
+
+
 def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
-                dpi=200, seed=None, max_pages=None, progress=None):
+                dpi=200, seed=None, max_pages=None, progress=None, page_size="auto"):
     """Convert a PDF. Returns (pdf bytes, report dict)."""
     src = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     if src.needs_pass:
@@ -657,16 +717,25 @@ def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
     rng = random.Random(seed)
     rng_np = np.random.default_rng(seed)
     out = pymupdf.open()
-    report = {"pages": 0, "handwritten": 0, "kept": 0, "missing": {}}
+    report = {"pages": 0, "handwritten": 0, "kept": 0, "missing": {}, "enlarged": 0, "scale": 1.0}
     total = len(src) if max_pages is None else min(len(src), max_pages)
     for i in range(total):
-        image, ink_layer, counts = render_page(src, i, profile, zoom, rng, messiness, paper)
+        rect = src[i].rect
+        sw, sh, k = _sheet(rect.width, rect.height, page_size)
+        frame = None
+        if (sw, sh) != (rect.width, rect.height):
+            FH, FW = int(round(sh * zoom)), int(round(sw * zoom))
+            frame = (FH, FW, max(0, int(round((FH - rect.height * k * zoom) / 2))),
+                     max(0, int(round((FW - rect.width * k * zoom) / 2))))
+        image, ink_layer, counts = render_page(src, i, profile, zoom * k, rng, messiness, paper, frame)
         image = _apply_ink(image, ink_layer, colour, rng_np)
         buf = io.BytesIO()
         Image.fromarray(image).save(buf, "JPEG", quality=88, optimize=True)
-        rect = src[i].rect
-        page = out.new_page(width=rect.width, height=rect.height)
+        page = out.new_page(width=sw, height=sh)
         page.insert_image(page.rect, stream=buf.getvalue())
+        if k > 1.01:
+            report["enlarged"] += 1
+            report["scale"] = max(report["scale"], round(k, 3))
         report["pages"] += 1
         report["handwritten"] += counts["handwritten"]
         report["kept"] += counts["kept"]
@@ -675,4 +744,8 @@ def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
         if progress:
             progress(i + 1, total)
     report["missing"] = dict(sorted(report["missing"].items(), key=lambda kv: -kv[1]))
+    size = body_size(src)
+    if size:
+        report["text_size"] = size                                     # as typeset
+        report["written_size"] = round(size * report["scale"], 1)      # on the sheet
     return out.tobytes(deflate=True, garbage=3), report

@@ -29,7 +29,7 @@ FOLDER = "HandwritingApp"
 PROGRAM = ["app.py", "handwriting_app.pyw", "requirements.txt", "README.md",
            "hwlib", "static", "tools",
            "builtin"]                       # handwriting made for this copy's user: not in every copy
-LIBRARIES = "import flask, cv2, numpy, PIL, pymupdf"
+LIBRARIES = "import flask, cv2, numpy, PIL, pymupdf, anthropic"
 WINDOWS = os.name == "nt"
 REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall" + "\\" + FOLDER
 
@@ -651,6 +651,17 @@ def uninstall():
     unregister()
     os.chdir(os.path.expanduser("~"))                           # never stand in the folder being removed
     if os.path.isdir(root):
+        if keep:
+            # Only the handwriting is kept: not the Claude API key, nor answers solved.
+            for item in ("claude.json", "solutions"):
+                path = os.path.join(root, "data", item)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                elif os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
         for item in os.listdir(root):
             if keep and item == "data":
                 continue

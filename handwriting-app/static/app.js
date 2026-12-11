@@ -88,6 +88,7 @@ async function showProfile() {
   const has = current !== null;
   $("step-sample").hidden = !has;
   $("step-convert").hidden = !has;
+  $("step-solve").hidden = !has;
   $("profile-delete").hidden = !has;
   $("profile-export").hidden = !has;
   if (!has) {
@@ -131,6 +132,7 @@ async function showProfile() {
     return tile;
   }));
   $("convert").disabled = p.glyphs === 0;
+  if (!solveRun) $("solve").disabled = p.glyphs === 0;
 }
 
 $("profile-select").onchange = (e) => {
@@ -598,6 +600,7 @@ $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
   form.append("paper", $("opt-paper").value);
   form.append("messiness", $("opt-mess").value);
   form.append("dpi", $("opt-dpi").value);
+  form.append("page_size", $("opt-page").value);
   status(out, "Converting. Long documents take a little while.");
   try {
     const res = await api("/api/convert", { method: "POST", body: form });
@@ -617,6 +620,7 @@ $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
       text += ` ${report.kept} were left typeset because the profile has no sample for them`;
       text += missing.length ? `: ${missing.slice(0, 30).join(" ")}` : ".";
     }
+    text += " " + sizeReport(report);
     if (!report.handwritten) {
       text = "No text was found in this PDF, so nothing was changed. " +
              "Scanned documents and PDFs whose text is stored as pictures cannot be converted.";
@@ -624,6 +628,215 @@ $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
     status(out, text, !report.handwritten);
   } catch (err) { status(out, err.message, true); }
 });
+
+/* ---------- writing size ---------- */
+const SHEET_INCHES = { letter: [8.5, 11], a4: [8.27, 11.69] };
+const LATEX_SIZES = [10, 10.95, 11.95];          // what 10pt, 11pt and 12pt LaTeX text measures
+
+function sizeSnippet() {
+  const base = parseFloat($("size-base").value);
+  const target = Math.min(48, Math.max(12, parseFloat($("size-target").value) || 30));
+  const [w, h] = SHEET_INCHES[$("size-sheet").value];
+  const margin = parseFloat($("size-margin").value);
+  const k = target / base;
+  const inches = (v) => `${(v / k).toFixed(3)}in`;
+  $("size-snippet").textContent =
+    `% Written at ${target}pt: LaTeX lays the text out on a small page, and\n` +
+    `% LaTeX to Handwriting writes that page on a full ${$("size-sheet").selectedOptions[0].text} sheet.\n` +
+    "\\usepackage{geometry}\n" +
+    `\\geometry{paperwidth=${inches(w)}, paperheight=${inches(h)}, margin=${inches(margin)}}`;
+  const words = Math.max(1, Math.round((w - 2 * margin) * 72 / k / (0.5 * base) / 6));
+  $("size-note").textContent = k < 1.2
+    ? "That is about the size of your text already: the app writes it as it is."
+    : `About ${words} word${words === 1 ? "" : "s"} a line. Break long equations over several lines.`;
+}
+for (const id of ["size-base", "size-target", "size-sheet", "size-margin"]) $(id).oninput = sizeSnippet;
+sizeSnippet();
+$("size-copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("size-snippet").textContent);
+    status($("size-note"), "Copied. Paste the lines just before \\begin{document}.");
+  } catch (_) {
+    getSelection().selectAllChildren($("size-snippet"));
+    status($("size-note"), "Press Ctrl+C to copy the selected lines.");
+  }
+};
+
+/** A sentence on how large the conversion wrote, and the size box set to the PDF's text size. */
+function sizeReport(report) {
+  if (!report.text_size) return "";
+  const base = LATEX_SIZES.reduce((a, b) => (Math.abs(b - report.text_size) < Math.abs(a - report.text_size) ? b : a));
+  if (Math.abs(base - report.text_size) < 0.4) { $("size-base").value = String(base); sizeSnippet(); }
+  if (report.enlarged) {
+    return `The page${report.enlarged === 1 ? " was" : "s were"} enlarged to a full sheet: ` +
+           `the writing is about ${Math.round(report.written_size)}pt.`;
+  }
+  return report.text_size < 20
+    ? `The text is about ${Math.round(report.text_size)}pt. To write it larger, see “Writing size” below.`
+    : "";
+}
+
+/* ---------- solving questions ---------- */
+let solveRun = null;                 // id of the run shown
+let solverTimer = null;
+const MB = (n) => Math.round(n / 1048576);
+
+async function loadSolver() {
+  clearTimeout(solverTimer);
+  let s;
+  try { s = await getJSON("/api/solver"); } catch (_) { return; }
+  const access = {
+    key: `Claude: using the API key you saved (ending in ${s.key_end}).`,
+    environment: "Claude: using the API key set on this computer (ANTHROPIC_API_KEY).",
+    signin: "Claude: using your Anthropic sign-in (ant auth login).",
+  }[s.access];
+  status($("claude-status"), !s.library ? "The library the app uses for Claude is missing: run the installer again."
+    : access || "Claude is not set up yet: open “Claude access” below and add an API key.", !s.library);
+  $("claude-key-remove").hidden = s.access !== "key";
+  if (s.library && !s.access) $("claude-key-box").open = true;
+  const L = s.latex;
+  const d = L.download;
+  let text;
+  if (L.downloading && d) {
+    text = d.step === "unpack" ? `LaTeX: setting it up (${d.done.toLocaleString()} of ${d.total.toLocaleString()} files)…`
+                               : `LaTeX: downloading it (${MB(d.done)} of ${MB(d.total)} MB)…`;
+  } else if (L.ready) {
+    text = `LaTeX: ${L.name === "LaTeX" ? "found on this computer" : L.name}, for typesetting the answers.`;
+  } else {
+    text = (d && d.state === "failed" ? `LaTeX: ${d.error} ` : "LaTeX: not on this computer yet. ") +
+      `The app downloads it (${L.download_mb} MB, only once) the first time it is needed.`;
+  }
+  $("latex-status").textContent = text;
+  $("latex-get").hidden = L.ready || L.downloading;
+  if (L.downloading) solverTimer = setTimeout(loadSolver, 1500);
+  if (s.running && !solveRun) follow(s.running);              // the page was reloaded during a run
+}
+
+$("claude-key-save").onclick = (e) => busy(e.target, "Checking…", async () => {
+  const key = $("claude-key").value.trim();
+  if (!key) return status($("claude-key-status"), "Paste the key first.", true);
+  try {
+    await api("/api/solver/key", { method: "POST", headers: { "Content-Type": "application/json" },
+                                   body: JSON.stringify({ api_key: key }) });
+    $("claude-key").value = "";
+    status($("claude-key-status"), "Saved. Claude is ready.");
+    $("claude-key-box").open = false;
+  } catch (err) { status($("claude-key-status"), err.message, true); }
+  await loadSolver();
+});
+$("claude-key-remove").onclick = (e) => busy(e.target, "Removing…", async () => {
+  await api("/api/solver/key", { method: "DELETE" });
+  status($("claude-key-status"), "The saved key was removed from this computer.");
+  await loadSolver();
+});
+$("latex-get").onclick = (e) => busy(e.target, "Starting…", async () => {
+  await api("/api/solver/latex", { method: "POST" });
+  await loadSolver();
+});
+
+function convertForm(form) {
+  form.append("profile", current);
+  form.append("ink", $("opt-ink").value);
+  form.append("paper", $("opt-paper").value);
+  form.append("messiness", $("opt-mess").value);
+  form.append("dpi", $("opt-dpi").value);
+  form.append("page_size", $("opt-page").value);
+  return form;
+}
+
+$("solve").onclick = (e) => busy(e.target, "Sending…", async () => {
+  const files = [...$("questions-file").files];
+  const typed = $("questions-text").value.trim();
+  if (!files.length && !typed) return status($("solve-status"), "Choose a file with the questions, or type them in.", true);
+  const form = convertForm(new FormData());
+  for (const f of files) form.append("questions", f);
+  form.append("text", typed);
+  form.append("size", $("solve-size").value);
+  form.append("copy", $("solve-copy").checked ? "1" : "0");
+  try {
+    const run = await getJSON("/api/solve", { method: "POST", body: form });
+    follow(run.id);
+  } catch (err) { status($("solve-status"), err.message, true); }
+});
+
+$("solve-stop").onclick = (e) => busy(e.target, "Stopping…", async () => {
+  if (solveRun) await api(`/api/solve/${solveRun}/stop`, { method: "POST" }).catch(() => {});
+});
+
+$("solve-retypeset").onclick = (e) => busy(e.target, "Starting…", async () => {
+  if (!solveRun) return;
+  try {
+    await api(`/api/solve/${solveRun}/typeset`, { method: "POST", headers: { "Content-Type": "application/json" },
+                                                  body: JSON.stringify({ body: $("solve-body").value }) });
+    follow(solveRun);
+  } catch (err) { status($("solve-status"), err.message, true); }
+});
+
+function dollars(run) {
+  return run.dollars >= 0.005 ? ` Claude's work cost about $${run.dollars.toFixed(2)}.` : "";
+}
+
+function follow(id) {
+  solveRun = id;
+  clearTimeout(follow.timer);
+  const out = $("solve-status");
+  const tick = async () => {
+    let run;
+    try { run = await getJSON(`/api/solve/${id}`); } catch (err) {
+      out.classList.remove("working");
+      $("solve-stop").hidden = true;
+      $("solve").disabled = false;
+      return status(out, err.status === 404 ? "This run was lost: the app was restarted." : err.message, true);
+    }
+    if (solveRun !== id) return;
+    const working = run.state === "working";
+    $("solve").disabled = working;
+    $("solve-retypeset").disabled = working;
+    $("solve-stop").hidden = !working;
+    out.classList.toggle("working", working);
+    if (working) {
+      status(out, run.step + (run.detail ? ` · ${run.detail}` : "") + (run.dollars >= 0.005 ? ` · about $${run.dollars.toFixed(2)} so far` : ""));
+      follow.timer = setTimeout(tick, 1200);
+      return;
+    }
+    showRun(run);
+    loadSolver();
+  };
+  tick();
+}
+
+function showRun(run) {
+  const out = $("solve-status");
+  const files = run.files || [];
+  const base = `/api/solve/${run.id}/file/`;
+  for (const [id, kind, name] of [["solve-get-hand", "handwritten", "answers-handwritten.pdf"],
+                                  ["solve-get-typeset", "typeset", "answers-typeset.pdf"],
+                                  ["solve-get-tex", "tex", "answers.tex"]]) {
+    const link = $(id);
+    link.hidden = !files.includes(kind);
+    link.href = `${base}${kind}?download=1`;
+    link.download = name;
+  }
+  if (run.body) $("solve-body").value = run.body;
+  $("solve-result").hidden = !(files.length || run.body);
+  const preview = $("solve-preview");
+  preview.hidden = !files.includes("handwritten");
+  if (!preview.hidden) preview.src = `${base}handwritten?t=${Date.now()}`;
+  if (run.state === "done") {
+    const r = run.report || {};
+    let text = (run.retyped ? "Written again from your LaTeX" : "Done") +
+      `: ${r.pages} page${r.pages === 1 ? "" : "s"} written by hand` +
+      (r.written_size ? `, at about ${Math.round(r.written_size)}pt.` : ".");
+    if (r.kept) text += ` ${r.kept} characters were left typeset because your handwriting has no sample for them.`;
+    text += run.retyped ? " Claude was not asked again, so this cost nothing." : dollars(run);
+    status(out, text + (run.warning ? " " + run.warning : ""), Boolean(run.warning));
+  } else if (run.state === "stopped") {
+    status(out, "Stopped." + (run.retyped ? "" : dollars(run)));
+  } else {
+    status(out, (run.error || "It did not work.") + (run.retyped ? "" : dollars(run)), true);
+    if (run.body) $("solve-edit").open = true;
+  }
+}
 
 /* ---------- connection to the app ---------- */
 // The page holds one stream open for as long as it is open. The app uses it to
@@ -650,6 +863,7 @@ if (window.EventSource) {
 /* ---------- start ---------- */
 (async () => {
   const meta = await getJSON("/api/meta");
+  loadSolver();
   const cap = (s) => s[0].toUpperCase() + s.slice(1);
   $("opt-ink").replaceChildren(...meta.inks.map((v) => new Option(cap(v), v)));
   $("opt-paper").replaceChildren(...meta.papers.map((v) => new Option(cap(v), v)));
