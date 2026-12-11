@@ -67,6 +67,8 @@ Both ways add to the same profile, and you can remove any bad sample from the pr
 
 **A profile as a file.** "Save this profile to a file" (step 1) gives one ZIP file holding the whole profile: a copy to keep, or to take to another computer. "Load a profile from a file" adds such a file as a new profile; it never replaces one you have. The installer does the same for profiles found in a `data/profiles` folder next to it, so a ready-made profile can be delivered together with the app. Pages waiting to be labelled belong to the profile they were uploaded for: switching to another profile sets them aside.
 
+**Handwriting that comes with the app.** A copy of the app can come with a profile already made for its user, in a `builtin` folder next to `app.py` (it is not in this repository: it holds one person's handwriting). The app puts it in the data folder when it starts, chooses it, and says that there is nothing to upload: step 2 is folded away under "Add more handwriting (optional)". The profile keeps a fingerprint of each page it was made from (`pages.json`), so when those pages are uploaded again, as a PDF or as pictures, the app says they are in the profile already instead of asking for them to be labelled. A newer copy of the app adds its new samples to the profile put in place by an earlier one; samples removed by the user stay removed, and a profile of the user's own that only shares the name is left alone. If the profile is deleted it is not put back by itself: a button in step 1 brings it back.
+
 **Stand-ins.** A profile can hold stand-ins: letters put together from the writer's other strokes, for letters their sample did not contain. They are marked with a dashed border in the list of characters, and the app stops using a stand-in as soon as the profile has a real sample of that letter.
 
 What the app tells you when a file is not what it expects:
@@ -121,6 +123,8 @@ writes simulated phone photos of a filled-in template and a page of ordinary wri
 | `hwlib/suggest.py` | Guesses characters from those already in the profile |
 | `hwlib/learn.py` | Adds template pages to a profile at one common scale |
 | `hwlib/profile.py` | Stored glyphs and their metrics |
+| `hwlib/pages.py` | Fingerprints of the pages a profile was made from |
 | `hwlib/render.py` | PDF to handwritten PDF |
 | `hwlib/charset.py` | Character sets, aliases, stretch rules |
 | `static/` | Browser interface |
+| `builtin/` | A profile made for this copy's user, when there is one (not in the repository) |

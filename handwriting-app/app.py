@@ -28,7 +28,7 @@ import pymupdf
 import werkzeug.serving
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
-from hwlib import __version__, extract, freeform, learn, loader, render, suggest
+from hwlib import __version__, extract, freeform, learn, loader, pages, render, suggest
 from hwlib.charset import PALETTE, TEMPLATE_CHARS
 from hwlib.imageops import ExtractError
 from hwlib.profile import NAME_RE, Profile, export_profile, import_profile, list_profiles, read_grey
@@ -38,6 +38,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("HW_DATA", os.path.join(HERE, "data"))
 PROFILES = os.path.join(DATA, "profiles")
 PORT_NOTE = os.path.join(DATA, "port.txt")      # written by a copy that is not on the usual port
+# Handwriting profiles that come with this copy of the app (made for its user
+# from pages they sent), and the names of those put in the data folder before:
+# a profile the user deleted is not put back unasked.
+BUILTIN = os.environ.get("HW_BUILTIN", os.path.join(HERE, "builtin"))
+BROUGHT = os.path.join(DATA, "brought-over.txt")  # the installer adds the profiles it brought over
 
 # On Windows the registry can map these extensions to types browsers reject.
 mimetypes.add_type("text/css", ".css")
@@ -79,10 +84,126 @@ def _summary(prof):
     have = set(prof.chars())
     wanted = list(dict.fromkeys(TEMPLATE_CHARS))
     real = {g["char"] for g in prof.glyphs if g.get("source") != "standin"}
-    return {"name": prof.name, "glyphs": len(prof.glyphs), "chars": len(have),
-            "missing": [c for c in wanted if c not in have],
-            # letters the sample did not contain, put together from other strokes
-            "standins": sorted(have - real)}
+    out = {"name": prof.name, "glyphs": len(prof.glyphs), "chars": len(have),
+           "missing": [c for c in wanted if c not in have],
+           # letters the sample did not contain, put together from other strokes
+           "standins": sorted(have - real)}
+    if prof.builtin:
+        out["builtin"] = {"pages": prof.builtin.get("pages")}
+    return out
+
+
+# ---- profiles that come with the app ---------------------------------------
+
+def _builtins():
+    """name -> folder of each profile that came with the app."""
+    found = {}
+    try:
+        names = sorted(os.listdir(BUILTIN))
+    except OSError:
+        return found
+    for name in names:
+        if NAME_RE.match(name) and os.path.isfile(os.path.join(BUILTIN, name, "glyphs.json")):
+            found[name] = os.path.join(BUILTIN, name)
+    return found
+
+
+def _brought():
+    try:
+        with open(BROUGHT, encoding="utf-8") as fh:
+            return set(fh.read().splitlines())
+    except OSError:
+        return set()
+
+
+def _note_brought(name):
+    if name in _brought():
+        return
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        with open(BROUGHT, "a", encoding="utf-8") as fh:
+            fh.write(name + "\n")
+    except OSError:
+        pass
+
+
+def _copy_builtin(name, src):
+    """Put the built-in profile ``name`` in the data folder (it is not there)."""
+    dst = os.path.join(PROFILES, name)
+    tmp = dst + ".copying"
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        shutil.copytree(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        app.logger.exception("copying the built-in profile %s failed", name)
+        return False
+    _note_brought(name)
+    return True
+
+
+def _update_builtin(name, src):
+    """A copy of a built-in profile from an earlier version of the app gets
+    what this version adds: the new samples and the fingerprints of the pages.
+    Samples the user removed stay removed; a profile of their own that only
+    shares the name is left alone."""
+    new = Profile(BUILTIN, name)
+    release = (new.builtin or {}).get("release", 1)
+    prof = Profile(PROFILES, name)
+    have = {g["id"] for g in prof.glyphs}
+    mine = (prof.builtin or {}).get("release")
+    if mine is None:
+        first = {g["id"] for g in new.glyphs if g.get("since", 1) == 1}
+        if not first or len(first & have) < 0.9 * len(first):
+            return                                      # not a copy of this profile
+        mine = 1
+    if mine >= release:
+        return
+    added = 0
+    for g in new.glyphs:
+        if g.get("since", 1) > mine and g["id"] not in have:
+            try:
+                os.makedirs(prof.glyph_dir, exist_ok=True)
+                shutil.copy2(new.glyph_path(g["id"]), prof.glyph_path(g["id"]))
+            except OSError:
+                continue
+            prof.glyphs.append(dict(g))
+            added += 1
+    known = pages.read(prof.pages_path)
+    seen = {e["w"] for e in known}
+    known += [e for e in pages.read(new.pages_path) if e["w"] not in seen]
+    if known:
+        pages.write(prof.pages_path, known)
+    prof.builtin = dict(new.builtin or {}, release=release)
+    prof.__dict__.pop("_by_char", None)
+    prof.save()
+    app.logger.info("built-in profile %s: %d samples added", name, added)
+
+
+def _place_builtins():
+    """Make sure the profiles that came with the app are in the data folder."""
+    with _profile_lock:
+        brought = _brought()
+        for name, src in _builtins().items():
+            try:
+                if Profile(PROFILES, name).exists():
+                    _update_builtin(name, src)
+                    _note_brought(name)
+                elif name not in brought:
+                    os.makedirs(PROFILES, exist_ok=True)
+                    _copy_builtin(name, src)
+            except Exception:
+                app.logger.exception("setting up the built-in profile %s failed", name)
+
+
+_placed = threading.Event()
+
+
+def _builtins_placed():
+    if not _placed.is_set():
+        _place_builtins()
+        _placed.set()
 
 
 @app.errorhandler(400)
@@ -188,7 +309,35 @@ def meta():
 
 @app.get("/api/profiles")
 def profiles():
+    _builtins_placed()
     return jsonify([_summary(p) for p in list_profiles(PROFILES)])
+
+
+@app.get("/api/builtins")
+def builtins():
+    """The profiles that came with the app, and whether each is in use."""
+    _builtins_placed()
+    out = []
+    for name in _builtins():
+        prof = Profile(BUILTIN, name)
+        out.append({"name": name, "present": Profile(PROFILES, name).exists(),
+                    "pages": (prof.builtin or {}).get("pages")})
+    return jsonify(out)
+
+
+@app.post("/api/builtins/<name>/restore")
+def restore_builtin(name):
+    """Put back a profile that came with the app, after it was deleted."""
+    src = _builtins().get(name)
+    if src is None:
+        abort(404, "No such profile came with the app.")
+    with _profile_lock:
+        if Profile(PROFILES, name).exists():
+            abort(400, f"A profile called \"{name}\" exists already.")
+        os.makedirs(PROFILES, exist_ok=True)
+        if not _copy_builtin(name, src):
+            abort(500, "The profile could not be copied.")
+    return jsonify(_summary(_profile(name)))
 
 
 @app.post("/api/profiles")
@@ -297,6 +446,23 @@ def _keep_sample(name, glyphs, wanted=()):
     return sid
 
 
+_known_pages = pages.Index()
+
+
+def _page_files(first):
+    """name -> pages.json of each profile that has one, the profile ``first`` first."""
+    try:
+        names = sorted(os.listdir(PROFILES), key=lambda n: n != first)
+    except OSError:
+        return {}
+    found = {}
+    for name in names:
+        path = os.path.join(PROFILES, name, "pages.json")
+        if NAME_RE.match(name) and os.path.isfile(path):
+            found[name] = path
+    return found
+
+
 def _read_page(name, img, typeset, label, ordinary=False, wanted=()):
     """Work out what one uploaded image is and deal with it; returns its line of
     the report, or None for nothing to report.
@@ -308,6 +474,10 @@ def _read_page(name, img, typeset, label, ordinary=False, wanted=()):
     what it called a printed page has handwriting on it (the image is then that
     page without its text).  Only those pages are dealt with; the others were
     dealt with when the file was first uploaded."""
+    if not typeset:
+        owner = _known_pages.owner(img, _page_files(name))
+        if owner:
+            return {"kind": "known", "file": label, "profile": owner}
     what = extract.read_page(img)
     if ordinary:
         if what[0] == "template" or (what[0] == "other" and not typeset):
@@ -384,6 +554,8 @@ def upload(name):
     else:
         if results and all(r["kind"] == "typeset" for r in results):
             results = [{"kind": "typeset", "file": filename, "whole": True}]
+        elif results and all(r["kind"] == "known" for r in results):
+            pass                            # the pages a profile was made from: the rest are too
         elif done < total and not ordinary:
             results.append({"kind": "note", "file": filename,
                             "message": f"This PDF has more pages than the app reads in one go: only the "
@@ -705,6 +877,7 @@ def _console_no_quick_edit():
 def main():
     _console_no_quick_edit()
     os.makedirs(PROFILES, exist_ok=True)
+    _builtins_placed()
     host = os.environ.get("HW_HOST", "127.0.0.1")
     first = int(os.environ.get("HW_PORT", "5000"))
     local = "127.0.0.1" if host in ("0.0.0.0", "") else host

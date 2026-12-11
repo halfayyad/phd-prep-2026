@@ -27,7 +27,8 @@ SOURCE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = "LaTeX to Handwriting"
 FOLDER = "HandwritingApp"
 PROGRAM = ["app.py", "handwriting_app.pyw", "requirements.txt", "README.md",
-           "hwlib", "static", "tools"]
+           "hwlib", "static", "tools",
+           "builtin"]                       # handwriting made for this copy's user: not in every copy
 LIBRARIES = "import flask, cv2, numpy, PIL, pymupdf"
 WINDOWS = os.name == "nt"
 REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall" + "\\" + FOLDER
@@ -218,6 +219,8 @@ def copy_program(root):
     skip = shutil.ignore_patterns("__pycache__", "*.pyc")
     for item in PROGRAM:
         src, dst = os.path.join(SOURCE, item), os.path.join(root, item)
+        if not os.path.exists(src):
+            continue
         if os.path.isdir(src):
             shutil.rmtree(dst, ignore_errors=True)        # no stale files from an older version
             shutil.copytree(src, dst, ignore=skip, dirs_exist_ok=True)

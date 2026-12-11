@@ -33,15 +33,55 @@ async function busy(button, label, fn) {
 }
 
 /* ---------- profiles ---------- */
+let builtins = [];           // profiles that came with the app: {name, present, pages}
 async function loadProfiles(select) {
-  const list = await getJSON("/api/profiles");
+  const [list, made] = await Promise.all([getJSON("/api/profiles"), getJSON("/api/builtins").catch(() => [])]);
+  builtins = made;
   const sel = $("profile-select");
   sel.replaceChildren(...list.map((p) => new Option(`${p.name} (${p.chars} characters)`, p.name)));
   sel.hidden = list.length === 0;
+  const mine = list.find((p) => p.builtin);             // the handwriting made for this user
   if (select && list.some((p) => p.name === select)) sel.value = select;
+  else if (mine) sel.value = mine.name;
   else if (list.length) sel.value = list.reduce((a, b) => (b.glyphs > a.glyphs ? b : a)).name;   // the fullest one
   current = list.length ? sel.value : null;
+  const gone = builtins.find((b) => !b.present);
+  $("builtin-restore").hidden = !gone;
+  if (gone) {
+    $("builtin-restore").textContent = gone.pages
+      ? `Bring back your handwriting (made from the ${gone.pages} pages you sent)`
+      : `Bring back the profile "${gone.name}" that came with the app`;
+    $("builtin-restore").dataset.name = gone.name;
+  }
   await showProfile();
+}
+
+$("builtin-restore").onclick = (e) => busy(e.target, "Bringing it back…", async () => {
+  try {
+    const p = await getJSON(`/api/builtins/${e.target.dataset.name}/restore`, { method: "POST" });
+    await loadProfiles(leaveProfile() ? p.name : current);
+  } catch (err) { status($("profile-status"), err.message, true); }
+});
+
+// A profile that can be used as it is: adding handwriting to it is optional.
+let readyFor = null;         // the profile, and whether it was ready, when this was last shown
+function showReady(p) {
+  const ready = Boolean(p && (p.builtin || p.chars >= 60));
+  $("ready").hidden = !ready;
+  $("sample-heading").textContent = ready ? "Your handwriting" : "Teach it your handwriting";
+  $("add-more-summary").textContent = ready ? "Add more handwriting (optional)" : "Add your handwriting";
+  if (ready) {
+    const what = `${p.glyphs} samples of ${p.chars} different characters`;
+    $("ready-text").textContent = p.builtin && p.builtin.pages
+      ? `It was made from the ${p.builtin.pages} handwritten pages you sent (${what}), so there is ` +
+        "nothing to upload or label: go straight to step 3 below and choose your LaTeX PDF."
+      : `This profile has ${what}. Go to step 3 below; adding more pages is optional.`;
+  }
+  // Closed when there is nothing to do here, but never while pages wait to be labelled.
+  // Only when another profile is shown: an upload refreshes this, and must stay in view.
+  const key = `${current}|${ready}`;
+  if (key !== readyFor) $("add-more").open = !ready || queue.length > 0;
+  readyFor = key;
 }
 
 async function showProfile() {
@@ -50,11 +90,19 @@ async function showProfile() {
   $("step-convert").hidden = !has;
   $("profile-delete").hidden = !has;
   $("profile-export").hidden = !has;
-  if (!has) { status($("profile-status"), "Create a profile to begin."); return; }
+  if (!has) {
+    status($("profile-status"), builtins.some((b) => !b.present)
+      ? "Bring back your handwriting with the button below, or create a new profile."
+      : "Create a profile to begin.");
+    return;
+  }
   const p = await getJSON(`/api/profiles/${current}`);
-  status($("profile-status"), p.glyphs
+  status($("profile-status"), p.builtin && p.builtin.pages
+    ? `Your handwriting, made from the ${p.builtin.pages} pages you sent: ${p.glyphs} samples of ${p.chars} different characters.`
+    : p.glyphs
     ? `${p.glyphs} handwritten samples covering ${p.chars} different characters.`
     : "This profile is empty. Add your handwriting below.");
+  showReady(p);
   $("missing").textContent = p.missing.length
     ? `Not yet written (kept typeset if they occur): ${p.missing.join(" ")}` : "";
   $("standins").textContent = (p.standins || []).length
@@ -121,7 +169,9 @@ $("profile-import-file").onchange = (e) => busy($("profile-import"), "Loading…
   } catch (err) { status($("profile-status"), err.message, true); }
 });
 $("profile-delete").onclick = async () => {
+  const made = builtins.some((b) => b.name === current);
   if (!confirm(`Delete the profile "${current}" and all its handwriting samples?` +
+               (made ? " (It came with the app: a button to bring it back appears after.)" : "") +
                (queue.length ? " The pages waiting to be labelled are set aside too." : ""))) return;
   await api(`/api/profiles/${current}`, { method: "DELETE" });
   leaveProfile(false);
@@ -187,6 +237,26 @@ function groupByMessage(results) {
 
 function showReport(results) {
   const lines = [];
+  const known = results.filter((r) => r.kind === "known");
+  if (known.length) {
+    // The pages a profile was made from, uploaded again: nothing to learn from them.
+    const owners = [...new Set(known.map((r) => r.profile))];
+    const owner = owners.includes(current) ? current : owners[0];
+    const files = [...new Set(known.map((r) => r.file.replace(/, page \d+$/, "")))];
+    lines.push(reportLine(
+      `Nothing to do: ${known.length === 1 ? "this page is" : "these pages are"} from the handwriting ` +
+      `sample you sent, which is built into the profile "${owner}" already, so there is nothing to add or label. ` +
+      (owner === current ? "Go straight to step 3 below." : `Choose "${owner}" in step 1 to use it.`), files));
+    if (owner !== current) {
+      const li = document.createElement("li");
+      const button = document.createElement("button");
+      button.className = "secondary";
+      button.textContent = `Use the profile "${owner}"`;
+      button.onclick = () => { if (leaveProfile()) loadProfiles(owner); };
+      li.append(button);
+      lines.push(li);
+    }
+  }
   const template = results.filter((r) => r.kind === "template");
   if (template.length) {
     const pages = [...new Set(template.map((r) => r.page))].sort((a, b) => a - b);
@@ -404,6 +474,7 @@ async function showSample() {
   showSampleTitle();
   $("guess-note").hidden = guesses === 0;
   $("labeller").hidden = false;
+  $("add-more").open = true;
   countLabels();
   return note;
 }

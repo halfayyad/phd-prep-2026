@@ -31,11 +31,17 @@
     <button id="profile-export" class="secondary" hidden>Save this profile to a file</button>
     <button id="profile-import" class="secondary">Load a profile from a file</button>
     <input type="file" id="profile-import-file" accept=".zip,application/zip" hidden aria-label="Profile file">
+    <button id="builtin-restore" hidden></button>
   </div>
 </section>
 
 <section id="step-sample" hidden>
-  <h2><span class="num">2</span> Teach it your handwriting</h2>
+  <h2><span class="num">2</span> <span id="sample-heading">Teach it your handwriting</span></h2>
+  <div id="ready" class="ready" hidden>
+    <p><strong>Your handwriting is ready.</strong> <span id="ready-text"></span></p>
+  </div>
+  <details id="add-more" open>
+  <summary id="add-more-summary">Add your handwriting</summary>
   <p>The app needs an example of each character in your handwriting, and it has to know which
      character each example is. There are two ways to give it that. You can use both.</p>
   <div class="ways">
@@ -84,6 +90,7 @@
     </div>
   </div>
   <p id="sample-status" class="muted" role="status"></p>
+  </details>
 
   <details id="glyph-details">
     <summary>Characters in this profile</summary>

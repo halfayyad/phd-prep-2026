@@ -70,3 +70,9 @@ iframe { width: 100%; height: 720px; border: 1px solid var(--line); border-radiu
 .banner { position: sticky; top: 0; z-index: 10; padding: 12px 20px; text-align: center;
           background: var(--danger); color: #fff; font-weight: 600; }
 @media (prefers-color-scheme: dark) { .banner { color: #10131a; } }
+
+/* A profile that is ready to use: adding handwriting is optional. */
+.ready { background: #eaf6ea; border: 1px solid #8fc58f; border-radius: 6px; padding: 0.2em 0.9em; margin: 0.6em 0; }
+.ready strong { color: #1d6b1d; }
+#add-more > summary { cursor: pointer; font-weight: 600; margin: 0.6em 0; }
+#add-more[open] > summary { margin-bottom: 0.4em; }

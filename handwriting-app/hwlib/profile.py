@@ -17,6 +17,7 @@ import zipfile
 import cv2
 import numpy as np
 
+from . import pages
 from .charset import CAP_HEIGHT_CHARS, XHEIGHT_CHARS, candidates
 
 X_HEIGHT_EM = 0.431
@@ -88,14 +89,18 @@ class Profile:
         self.dir = os.path.join(root, name)
         self.glyph_dir = os.path.join(self.dir, "glyphs")
         self.meta_path = os.path.join(self.dir, "glyphs.json")
+        self.pages_path = os.path.join(self.dir, "pages.json")      # see pages.py
         self.glyphs = []
+        self.builtin = None          # for a profile that came with the app: see app.py
         self._cache = {}
         if os.path.exists(self.meta_path):
-            self.glyphs = _retry(self._load)
+            self.glyphs, self.builtin = _retry(self._load)
 
     def _load(self):
         with open(self.meta_path, encoding="utf-8") as fh:
-            return json.load(fh)["glyphs"]
+            meta = json.load(fh)
+        builtin = meta.get("builtin")
+        return meta["glyphs"], (builtin if isinstance(builtin, dict) else None)
 
     # -- persistence ---------------------------------------------------
     def exists(self):
@@ -105,7 +110,10 @@ class Profile:
         os.makedirs(self.glyph_dir, exist_ok=True)
         tmp = self.meta_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"glyphs": self.glyphs}, fh, ensure_ascii=False)
+            meta = {"glyphs": self.glyphs}
+            if self.builtin:
+                meta["builtin"] = self.builtin
+            json.dump(meta, fh, ensure_ascii=False)
         _retry(lambda: os.replace(tmp, self.meta_path))
 
     def glyph_path(self, gid):
@@ -203,6 +211,9 @@ def export_profile(profile):
                 pass                                   # a glyph without its picture is of no use
         z.writestr("glyphs.json", json.dumps({"format": 1, "name": profile.name, "glyphs": kept},
                                              ensure_ascii=False))
+        known = pages.read(profile.pages_path)
+        if known:
+            z.writestr("pages.json", json.dumps({"format": 1, "pages": known}))
     return buf.getvalue()
 
 
@@ -279,6 +290,14 @@ def import_profile(root, data, name):
         if not prof.glyphs:
             raise ValueError("This profile file holds no characters that the app can use.")
         prof.save()
+        try:                                            # the pages it was made from, if the file has them
+            info = z.getinfo(f"{prefix}pages.json")
+            if info.file_size <= 16 * 1024 * 1024:
+                known = pages.clean(json.loads(z.read(info).decode("utf-8")).get("pages"))
+                if known:
+                    pages.write(prof.pages_path, known)
+        except Exception:
+            pass                                        # without them the profile works just the same
     except BaseException:
         if made:
             shutil.rmtree(prof.dir, ignore_errors=True)
