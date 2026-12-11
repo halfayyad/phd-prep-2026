@@ -92,15 +92,17 @@ class Profile:
         self.pages_path = os.path.join(self.dir, "pages.json")      # see pages.py
         self.glyphs = []
         self.builtin = None          # for a profile that came with the app: see app.py
+        self.aside = []              # samples no longer used, kept in case: see app.py
         self._cache = {}
         if os.path.exists(self.meta_path):
-            self.glyphs, self.builtin = _retry(self._load)
+            self.glyphs, self.builtin, self.aside = _retry(self._load)
 
     def _load(self):
         with open(self.meta_path, encoding="utf-8") as fh:
             meta = json.load(fh)
-        builtin = meta.get("builtin")
-        return meta["glyphs"], (builtin if isinstance(builtin, dict) else None)
+        builtin, aside = meta.get("builtin"), meta.get("aside")
+        return (meta["glyphs"], (builtin if isinstance(builtin, dict) else None),
+                (aside if isinstance(aside, list) else []))
 
     # -- persistence ---------------------------------------------------
     def exists(self):
@@ -113,6 +115,8 @@ class Profile:
             meta = {"glyphs": self.glyphs}
             if self.builtin:
                 meta["builtin"] = self.builtin
+            if self.aside:
+                meta["aside"] = self.aside
             json.dump(meta, fh, ensure_ascii=False)
         _retry(lambda: os.replace(tmp, self.meta_path))
 

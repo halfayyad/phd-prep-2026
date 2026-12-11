@@ -170,7 +170,8 @@ def _copy_builtin(name, src, target):
         wanted = {g["id"] + ".png" for g in meta["glyphs"]}
         if not wanted <= set(os.listdir(os.path.join(tmp, "glyphs"))):
             raise OSError("the copy is missing pictures")
-        meta["builtin"] = dict(meta.get("builtin") or {}, name=name)
+        entry = {k: v for k, v in (meta.get("builtin") or {}).items() if k != "withdrawn"}
+        meta["builtin"] = dict(entry, name=name)
         with open(meta_path, "w", encoding="utf-8") as fh:
             json.dump(meta, fh, ensure_ascii=False)
         if os.path.isdir(dst) and not os.path.exists(os.path.join(dst, "glyphs.json")):
@@ -184,10 +185,33 @@ def _copy_builtin(name, src, target):
     return True
 
 
+# Copies made before this release of the built-in handwriting hold samples the
+# user labelled by hand on the very pages it was made from, under guesses the
+# app pre-filled; many of those were wrong.  See _update_builtin.
+SET_ASIDE_BEFORE = 4
+
+
+def _builtin_entry(new, name, release):
+    """The "builtin" entry of a copy: what the built-in profile says of itself,
+    less the list of samples it no longer has."""
+    entry = {k: v for k, v in (new.builtin or {}).items() if k != "withdrawn"}
+    return dict(entry, release=release, name=name)
+
+
 def _update_builtin(target, name):
     """The copy ``target`` of the built-in profile ``name``, made by an earlier
-    version of the app, gets what this version adds: the new samples and the
-    fingerprints of the pages.  Samples the user removed stay removed."""
+    version of the app, gets what this version changes: the new samples, the
+    fingerprints of the pages, and the samples taken out.  Samples the user
+    removed stay removed.
+
+    Samples that are taken out are set aside (kept in the profile's file, no
+    longer used), not deleted: the built-in samples that read as another
+    character, and, in copies made before release SET_ASIDE_BEFORE, the
+    samples the user labelled on pages of ordinary writing.  Those pages were
+    the very pages it was made from, so they add nothing, and the app's
+    guesses that the user confirmed on them were often wrong: half an E
+    became an "E", a B became a "b", a smudge became a "*".  Samples from the
+    template sheet, whose labels are certain, stay."""
     new = Profile(BUILTIN, name)
     release = (new.builtin or {}).get("release", 1)
     prof = Profile(PROFILES, target)
@@ -206,14 +230,30 @@ def _update_builtin(target, name):
                 continue
             prof.glyphs.append(dict(g))
             added += 1
+    gone = (new.builtin or {}).get("withdrawn") or {}
+    withdrawn = {gid for gid, r in gone.items() if isinstance(r, int) and r > mine}
+    since = {g["id"]: g.get("since", 1) for g in new.glyphs}
+
+    def stale(g):
+        if g["id"] in withdrawn:
+            return True
+        return (mine < SET_ASIDE_BEFORE and g["id"] not in since and g["id"] not in gone
+                and g.get("source") == "freeform" and "since" not in g)
+
+    aside = [dict(g, aside=release) for g in prof.glyphs if stale(g)]
+    prof.glyphs = [g for g in prof.glyphs if not stale(g)]
+    prof.aside += aside
+    for g in prof.glyphs:
+        if g["id"] in since and "since" not in g:
+            g["since"] = since[g["id"]]                     # copies from 1.3.0 did not say
     seen = {e["w"] for e in known}
     known += [e for e in pages.read(new.pages_path) if e["w"] not in seen]
     if known:
         pages.write(prof.pages_path, known)
-    prof.builtin = dict(new.builtin or {}, release=max(release, mine), name=name)
+    prof.builtin = _builtin_entry(new, name, max(release, mine))
     prof.__dict__.pop("_by_char", None)
     prof.save()
-    app.logger.info("built-in profile %s: %d samples added", name, added)
+    app.logger.info("built-in profile %s: %d samples added, %d set aside", name, added, len(aside))
 
 
 @contextlib.contextmanager

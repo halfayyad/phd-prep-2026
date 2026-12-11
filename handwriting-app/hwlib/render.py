@@ -48,6 +48,8 @@ _PIECES = {0x30: "(t", 0x40: "(b", 0x42: "(x", 0x31: ")t", 0x41: ")b", 0x43: ")x
 _MAPSTO_BAR = "\ue000"            # internal marker for the bar of ↦
 _DRAWING_FONTS = ("LINE", "LCIRCLE", "LASY")
 _BLACKBOARD = {"C": "ℂ", "H": "ℍ", "N": "ℕ", "P": "ℙ", "Q": "ℚ", "R": "ℝ", "Z": "ℤ"}
+LETTER_GAP = 0.07                 # em between the letters of a handwritten word, before narrowing
+WORD_INSET = 0.05                 # em a handwritten word keeps inside the typeset one, on each side
 
 
 def _pixmap(page, zoom):
@@ -284,7 +286,7 @@ def _group(glyphs):
         ch = _resolve(g)
         if ch and g["more"]:
             ch += g["more"]
-        job = {"char": ch, "box": list(g["box"]), "ppem": g["ppem"], "y": g["y"],
+        job = {"char": ch, "box": list(g["box"]), "ppem": g["ppem"], "x": g["x"], "y": g["y"],
                "adv": g["adv"], "fit": None, "font": g["font"], "upright": g["upright"]}
         i += 1
         if "CMEX" in g["font"].upper():
@@ -409,36 +411,88 @@ def render_page(doc, index, profile, zoom, rng, mess, paper):
                 gh *= min(1.0, max(0.6, iw / gw))
                 return draw(g, cx, (y0 + y1) / 2 - gh / 2, iw, gh, jitter=0.5)
 
-        # ordinary characters: natural size on the baseline, centred on the typeset glyph
-        total_w, start = sum(g["w"] for g in chosen), x0
-        for g in chosen:
-            gw, gh = g["w"] * ppem, (g["asc"] + g["desc"]) * ppem
-            slot = iw * g["w"] / total_w
-            centre, start = start + slot / 2, start + slot
-            top = job["y"] - g["asc"] * ppem
-            room = max(slot, job["adv"] / len(chosen)) * 1.18 + 0.06 * ppem
-            if gw > room:
-                f = room / gw
-                gw, gh = gw * f, gh * f ** 0.5
-                top = job["y"] - g["asc"] * ppem * f ** 0.5
-            # accents and raised or lowered symbols: follow the typeset position
-            if len(chosen) == 1 and abs((top + gh / 2) - (y0 + y1) / 2) > 0.3 * ppem:
-                top = (y0 + y1) / 2 - gh / 2
-            draw(g, centre, top, gw, gh)
-        return None
+        return chosen                  # an ordinary character: written as part of its word
 
+    boxes = np.array([j["box"] for j in jobs], np.float32).reshape(-1, 4)
+
+    def room_beside(word, x0, y0, x1, y1, ppem):
+        """The free space left and right of a word's ink, up to 1.5 em."""
+        overlap = np.minimum(y1, boxes[:, 3]) - np.maximum(y0, boxes[:, 1])
+        near = overlap > 0.25 * np.minimum(y1 - y0, boxes[:, 3] - boxes[:, 1])
+        near[[i for i, _, _ in word]] = False
+        far = 1.5 * ppem
+        left = near & (boxes[:, 0] < x0) & (boxes[:, 2] <= x0 + 0.05 * ppem)
+        right = near & (boxes[:, 2] > x1) & (boxes[:, 0] >= x1 - 0.05 * ppem)
+        gl = float((x0 - boxes[left, 2]).min()) if left.any() else far
+        gr = float((boxes[right, 0] - x1).min()) if right.any() else far
+        return min(max(gl, 0.0), far), min(max(gr, 0.0), far)
+
+    def write_word(word):
+        """Write the letters of one word one after the other, the way a hand
+        does, and narrow the word as a whole until it fits the space the
+        typeset word took.  Each letter keeps its own shape, and the spaces
+        between words stay as wide as LaTeX made them."""
+        ppem = word[0][1]["ppem"]
+        x0 = min(j["box"][0] for _, j, _ in word)
+        x1 = max(j["box"][2] for _, j, _ in word)
+        y0 = min(j["box"][1] for _, j, _ in word)
+        y1 = max(j["box"][3] for _, j, _ in word)
+        gl, gr = room_beside(word, x0, y0, x1, y1, ppem)
+        # Handwriting needs wider spaces between words than type does: next to
+        # another word the handwritten one stays a little inside the typeset
+        # one; at the end of a line it may lean out a little.
+        inset = min(WORD_INSET * ppem, 0.08 * (x1 - x0))
+        left = x0 + inset if gl < ppem else x0 - 0.05 * ppem
+        right = x1 - inset if gr < ppem else x1 + 0.05 * ppem
+        units = []
+        for _, j, chosen in word:
+            share = j["adv"] / len(chosen)
+            for g in chosen:
+                # one very wide letter should not narrow the whole word
+                units.append((j, g, len(chosen), min(g["w"] * j["ppem"], 1.6 * share + 0.1 * j["ppem"])))
+        gap = LETTER_GAP * ppem
+        natural = sum(u[3] for u in units) + gap * (len(units) - 1)
+        f = min(1.0, (right - left) / max(natural, 1e-6))
+        fv = f ** 0.5                               # narrowing shows less when the height gives a little too
+        x = (left + right) / 2 - natural * f / 2
+        for j, g, pieces, w in units:
+            gw = w * f
+            gh = (g["asc"] + g["desc"]) * j["ppem"] * fv
+            top = j["y"] - g["asc"] * j["ppem"] * fv
+            jy0, jy1 = j["box"][1], j["box"][3]
+            # hyphens, dots and other raised or lowered marks: follow the typeset position
+            if pieces == 1 and abs((top + gh / 2) - (jy0 + jy1) / 2) > 0.3 * j["ppem"]:
+                top = (jy0 + jy1) / 2 - gh / 2
+            draw(g, x + gw / 2, top, gw, gh)
+            x += gw + gap * f
+
+    def joins(prev, job):
+        """Whether ``job`` continues the word that ``prev`` ends: the same line
+        and size, and no space between them."""
+        ppem = prev["ppem"]
+        return (abs(job["ppem"] - ppem) < 0.03 * ppem and abs(job["y"] - prev["y"]) < 0.05 * ppem
+                and job["x"] - (prev["x"] + prev["adv"]) < 0.12 * ppem
+                and -0.3 * ppem < job["box"][0] - prev["box"][2] < 0.3 * ppem)
+
+    word = []
     skip = False
-    for job in jobs:
+    for i, job in enumerate(jobs):
         if skip:
             skip = False
             continue
         partner = job.get("partner")
         if partner and profile.variants(partner[0]):
             # ≠, ↦ and friends exist as single handwritten symbols
-            write(dict(job, char=partner[0], box=partner[1], adv=partner[2], fit=None))
+            job = dict(job, char=partner[0], box=partner[1], adv=partner[2], fit=None)
             skip = True
-            continue
-        write(job)
+        chosen = write(job)
+        if word and (chosen is None or not joins(word[-1][1], job)):
+            write_word(word)
+            word = []
+        if chosen is not None:
+            word.append((i, job, chosen))
+    if word:
+        write_word(word)
 
     # Rules are redrawn freehand; everything else that is not text
     # (figures, images, shading) is kept as it was.
