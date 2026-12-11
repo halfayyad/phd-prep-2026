@@ -122,19 +122,23 @@ class Index:
             return []
         known = self._seen.get(path)
         if known is None or known[0] != stamp:
-            pairs = [(_decode(e["w"]), _decode(e["c"])) for e in read(path)]
-            known = (stamp, pairs)
+            entries = [(_decode(e["w"]), _decode(e["c"]), e.get("n")) for e in read(path)]
+            known = (stamp, entries)
             self._seen[path] = known
         return known[1]
 
+    def count(self, path):
+        """How many pages the profile behind ``path`` was made from."""
+        return len(self._load(path))
+
     def owner(self, img, profiles):
-        """The first of ``profiles`` (name -> pages.json path) built from this
-        page, or None."""
+        """(name, page number or None) of the first of ``profiles`` (name ->
+        pages.json path) built from this page, or None."""
         fp = fingerprint(img)
         whole, part = _decode(fp["w"]), _decode(fp["c"])
         for name, path in profiles.items():
-            for w, c in self._load(path):
+            for w, c, n in self._load(path):
                 if (whole is not None and float(whole @ w) >= WHOLE_MATCH) or \
                         (part is not None and float(part @ c) >= PART_MATCH):
-                    return name
+                    return name, n
         return None

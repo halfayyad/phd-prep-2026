@@ -64,7 +64,7 @@ $("builtin-restore").onclick = (e) => busy(e.target, "Bringing it back…", asyn
 });
 
 // A profile that can be used as it is: adding handwriting to it is optional.
-let readyFor = null;         // the profile, and whether it was ready, when this was last shown
+let readyFor = null;         // the profile this was last shown for
 function showReady(p) {
   const ready = Boolean(p && (p.builtin || p.chars >= 60));
   $("ready").hidden = !ready;
@@ -78,10 +78,10 @@ function showReady(p) {
       : `This profile has ${what}. Go to step 3 below; adding more pages is optional.`;
   }
   // Closed when there is nothing to do here, but never while pages wait to be labelled.
-  // Only when another profile is shown: an upload refreshes this, and must stay in view.
-  const key = `${current}|${ready}`;
-  if (key !== readyFor) $("add-more").open = !ready || queue.length > 0;
-  readyFor = key;
+  // Only when another profile is shown: an upload or a labelled page refreshes this, and
+  // what it reports must stay in view, even when it has just made the profile ready.
+  if (current !== readyFor) $("add-more").open = !ready || queue.length > 0;
+  readyFor = current;
 }
 
 async function showProfile() {
@@ -242,17 +242,36 @@ function showReport(results) {
     // The pages a profile was made from, uploaded again: nothing to learn from them.
     const owners = [...new Set(known.map((r) => r.profile))];
     const owner = owners.includes(current) ? current : owners[0];
+    const gone = known.some((r) => r.profile === owner && r.gone);
     const files = [...new Set(known.map((r) => r.file.replace(/, page \d+$/, "")))];
-    lines.push(reportLine(
-      `Nothing to do: ${known.length === 1 ? "this page is" : "these pages are"} from the handwriting ` +
-      `sample you sent, which is built into the profile "${owner}" already, so there is nothing to add or label. ` +
-      (owner === current ? "Go straight to step 3 below." : `Choose "${owner}" in step 1 to use it.`), files));
-    if (owner !== current) {
+    const only = known.length === results.filter((r) => r.kind !== "note").length;   // nothing else in this upload
+    const these = known.length === 1 ? "this page is" : "these pages are";
+    let text;
+    if (gone) {
+      text = `${only ? "Nothing to label: " : ""}${these} from the handwriting sample you sent, which came with ` +
+             "the app already made into a profile. You deleted that profile: bring it back with the button below " +
+             "instead of labelling the pages again.";
+    } else if (only) {
+      text = `Nothing to do: ${these} from the handwriting sample you sent, which is built into the profile ` +
+             `"${owner}" already, so there is nothing to add or label. ` +
+             (owner === current ? "Go straight to step 3 below." : `Choose "${owner}" in step 1 to use it.`);
+    } else {
+      text = `Skipped, because ${these} in the profile "${owner}" already (they are from the handwriting sample you sent).`;
+    }
+    lines.push(reportLine(text, files));
+    if (gone || owner !== current) {
       const li = document.createElement("li");
       const button = document.createElement("button");
       button.className = "secondary";
-      button.textContent = `Use the profile "${owner}"`;
-      button.onclick = () => { if (leaveProfile()) loadProfiles(owner); };
+      button.textContent = gone ? "Bring back your handwriting" : `Use the profile "${owner}"`;
+      button.onclick = gone
+        ? (e) => busy(e.target, "Bringing it back…", async () => {
+            try {
+              const p = await getJSON(`/api/builtins/${owner}/restore`, { method: "POST" });
+              if (leaveProfile()) await loadProfiles(p.name); else await loadProfiles(current);
+            } catch (err) { status($("upload-status"), err.message, true); }
+          })
+        : () => { if (leaveProfile()) loadProfiles(owner); };
       li.append(button);
       lines.push(li);
     }
@@ -319,7 +338,8 @@ async function addFiles(files, ordinary = false) {
   if (uploading) return;
   uploading = true;
   const out = $("upload-status");
-  const locked = [$("upload"), $("profile-select"), $("profile-create"), $("profile-delete"), $("profile-import")];
+  const locked = [$("upload"), $("profile-select"), $("profile-create"), $("profile-delete"), $("profile-import"),
+                  $("builtin-restore")];
   const was = locked.map((el) => el.disabled);
   locked.forEach((el) => { el.disabled = true; });    // the pages are read into the profile chosen now
   $("upload-report").hidden = true;

@@ -158,8 +158,9 @@ def _update_builtin(name, src):
         if not first or len(first & have) < 0.9 * len(first):
             return                                      # not a copy of this profile
         mine = 1
-    if mine >= release:
-        return
+    if mine >= release and prof.builtin and (os.path.exists(prof.pages_path)
+                                             or not os.path.exists(new.pages_path)):
+        return                                          # up to date
     added = 0
     for g in new.glyphs:
         if g.get("since", 1) > mine and g["id"] not in have:
@@ -175,7 +176,7 @@ def _update_builtin(name, src):
     known += [e for e in pages.read(new.pages_path) if e["w"] not in seen]
     if known:
         pages.write(prof.pages_path, known)
-    prof.builtin = dict(new.builtin or {}, release=release)
+    prof.builtin = dict(new.builtin or {}, release=max(release, mine))
     prof.__dict__.pop("_by_char", None)
     prof.save()
     app.logger.info("built-in profile %s: %d samples added", name, added)
@@ -450,15 +451,21 @@ _known_pages = pages.Index()
 
 
 def _page_files(first):
-    """name -> pages.json of each profile that has one, the profile ``first`` first."""
+    """name -> pages.json of each profile that has one, the profile ``first``
+    first; then those of profiles that came with the app and were deleted, so
+    that their pages are still recognised (the page offers to bring them back)."""
     try:
         names = sorted(os.listdir(PROFILES), key=lambda n: n != first)
     except OSError:
-        return {}
+        names = []
     found = {}
     for name in names:
         path = os.path.join(PROFILES, name, "pages.json")
         if NAME_RE.match(name) and os.path.isfile(path):
+            found[name] = path
+    for name, src in _builtins().items():
+        path = os.path.join(src, "pages.json")
+        if name not in found and not Profile(PROFILES, name).exists() and os.path.isfile(path):
             found[name] = path
     return found
 
@@ -475,9 +482,15 @@ def _read_page(name, img, typeset, label, ordinary=False, wanted=()):
     page without its text).  Only those pages are dealt with; the others were
     dealt with when the file was first uploaded."""
     if not typeset:
-        owner = _known_pages.owner(img, _page_files(name))
-        if owner:
-            return {"kind": "known", "file": label, "profile": owner}
+        files = _page_files(name)
+        found = _known_pages.owner(img, files)
+        if found:
+            owner, n = found
+            result = {"kind": "known", "file": label, "profile": owner, "page": n,
+                      "of": _known_pages.count(files[owner])}
+            if os.path.dirname(files[owner]) != os.path.join(PROFILES, owner):
+                result["gone"] = True               # came with the app, and the user deleted it
+            return result
     what = extract.read_page(img)
     if ordinary:
         if what[0] == "template" or (what[0] == "other" and not typeset):
@@ -554,8 +567,10 @@ def upload(name):
     else:
         if results and all(r["kind"] == "typeset" for r in results):
             results = [{"kind": "typeset", "file": filename, "whole": True}]
-        elif results and all(r["kind"] == "known" for r in results):
-            pass                            # the pages a profile was made from: the rest are too
+        elif (results and done < total and len(results) == done
+              and all(r["kind"] == "known" and r["profile"] == results[0]["profile"]
+                      and r.get("page") == i + 1 and r.get("of") == total for i, r in enumerate(results))):
+            pass                            # the very file a profile was made from: the rest are known too
         elif done < total and not ordinary:
             results.append({"kind": "note", "file": filename,
                             "message": f"This PDF has more pages than the app reads in one go: only the "
