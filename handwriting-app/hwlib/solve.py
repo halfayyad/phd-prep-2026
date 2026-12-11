@@ -4,13 +4,15 @@ a small page and written out by hand on a full sheet (see render.convert_pdf).
 import base64
 import io
 import re
+import threading
 
+import numpy as np
 import pymupdf
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 MODEL = "claude-opus-5-5"
 EFFORT, FIX_EFFORT = "high", "medium"
-MAX_TOKENS = 64000
+MAX_TOKENS = 128000                    # the most Claude Opus 5.5 writes in one reply (thinking included)
 FALLBACKS = "server-side-fallback-2026-07-01"   # beta: a declined request is retried on another model
 # Dollars per million tokens (input, output), for the estimate shown after a run.
 PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-opus-5": (5.0, 25.0), "claude-opus-4-8": (5.0, 25.0),
@@ -19,10 +21,12 @@ PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-opus-5": (5.0, 25.0), "claude-
 MAX_PDF_PAGES = 100
 MAX_TEXT = 200_000                     # characters of questions typed or in a text file
 IMAGE_SIDE = 2000                      # pixels: larger pictures are made smaller before sending
+MAX_REQUEST = 30 * 2**20               # bytes of questions as sent (Anthropic takes at most 32 MB a request)
 
 BASE_PT = 10.95                        # the answers are typeset in 11pt LaTeX...
 SHEETS = {"letter": (8.5, 11.0), "a4": (8.27, 11.69)}
-MARGIN_IN = 0.75                       # ...with these margins on the full sheet
+MARGIN_IN = 1.0                        # ...with these margins on the full sheet
+HEADSEP_PT, FOOTSKIP_PT = 25.0, 30.0   # LaTeX's own, between the text and the header or page number
 
 MACROS = r"""\providecommand{\R}{\mathbb{R}}
 \providecommand{\N}{\mathbb{N}}
@@ -54,13 +58,12 @@ UNICODE = {"≤": r"\le", "≥": r"\ge", "≠": r"\ne", "≈": r"\approx", "≡"
            "Φ": r"\Phi", "Ψ": r"\Psi", "Ω": r"\Omega"}
 
 PREAMBLE = r"""\documentclass[11pt]{article}
-\usepackage[paperwidth=%(w).3fin,paperheight=%(h).3fin,margin=%(m).3fin]{geometry}
+\usepackage[paperwidth=%(w).3fin,paperheight=%(h).3fin,margin=%(m).3fin,headsep=%(headsep).2fpt,footskip=%(footskip).2fpt]{geometry}
 \usepackage{amsmath,amssymb,amsthm,bm}
 \setlength{\parindent}{0pt}
 \setlength{\parskip}{0.5\baselineskip}
 \allowdisplaybreaks
 \sloppy
-%(defs)s
 %(macros)s
 %(unicode)s
 \begin{document}
@@ -102,11 +105,28 @@ wide must be split over several lines (in align* or gather*), not shrunk."""
 
 
 class SolveError(Exception):
-    """Something the user can read: why the questions could not be solved."""
+    """Something the user can read: why the questions could not be solved.
+    ``dollars``: what the requests that failed cost all the same."""
+
+    def __init__(self, message, dollars=0.0):
+        super().__init__(message)
+        self.dollars = dollars
 
 
 class Stopped(Exception):
-    """The user stopped the run."""
+    """The user stopped the run.  ``dollars``: the least the request that was
+    cut off costs (the questions it had read)."""
+
+    def __init__(self, dollars=0.0):
+        super().__init__("stopped")
+        self.dollars = dollars
+
+
+def page_furniture(k, margin_in):
+    """Where the header and the page number go on a page shrunk ``k`` times
+    with ``margin_in`` margins: inside the margins, as on a full-size page."""
+    margin_pt = margin_in * 72
+    return {"headsep": min(HEADSEP_PT / k, 0.4 * margin_pt), "footskip": min(FOOTSKIP_PT / k, 0.6 * margin_pt)}
 
 
 def layout(size_pt, sheet):
@@ -115,46 +135,123 @@ def layout(size_pt, sheet):
     k = size_pt / BASE_PT
     w, h = SHEETS.get(sheet, SHEETS["letter"])
     chars = int((w - 2 * MARGIN_IN) * 72 / k / (0.5 * BASE_PT))
-    return {"w": w / k, "h": h / k, "m": MARGIN_IN / k}, chars
+    return dict({"w": w / k, "h": h / k, "m": MARGIN_IN / k}, **page_furniture(k, MARGIN_IN / k)), chars
 
 
-# Commands that only work before \begin{document}, and those that reach outside the document.
-_BRACED = r"\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}"
-_PREAMBLE_ONLY = re.compile(r"\\DeclareMathOperator\*?\s*" + _BRACED + r"\s*" + _BRACED)
-_DEFINITION = re.compile(r"^\s*\\(?:newcommand|renewcommand|providecommand|DeclareMathOperator|"
-                         r"DeclareRobustCommand|def|let|newtheorem)\b.*$", re.M)
-_OUTSIDE = re.compile(r"\\(?:input|include|includegraphics|includeonly)\s*(?:\[[^\]]*\])?\s*" + _BRACED
-                      + r"|\\(?:immediate|openin|openout|write\d*|read\d*|special|pdfobj|pdfximage)\b")
+# Claude's LaTeX goes through clean_body before it is typeset.  Besides tidying
+# it, that takes out every way LaTeX has of reading or writing other files,
+# running programs, or making such a command out of plain text (\csname, ^^5c,
+# a changed \catcode, \begin{\name}), so that text slipped into the questions
+# cannot get the answers to show a file of this computer.  The TeX run itself
+# is restricted too (see tex.run_latex).
+_FORBIDDEN = frozenset("""read readline write immediate special catcode lccode uccode lowercase uppercase
+MakeLowercase MakeUppercase MakeTitlecase csname endcsname lastnamedcs begincsname ifcsname scantokens
+scantextokens makeatletter makeatother ExplSyntaxOn ExplSyntaxOff UseName ExpandArgs csuse usepackage
+RequirePackage documentclass LoadClass LoadClassWithOptions endinput verbatiminput directlua latelua
+write18 ShellEscape primitive newwrite newread closein closeout errorstopmode scrollmode pausing
+interactionmode NewEnvironmentCopy RenewEnvironmentCopy DeclareEnvironmentCopy NewCommandCopy
+RenewCommandCopy DeclareCommandCopy""".split())
+_FORBIDDEN_START = ("pdf", "xetex", "lua", "include", "write", "openin", "openout")
+_FORBIDDEN_PART = ("input", "file", "@")                    # \InputIfFileExists, \filecontents, \@@input...
+_FORBIDDEN_FOLDED = frozenset(n.lower() for n in _FORBIDDEN)
+_TOKEN = re.compile(r"\\([A-Za-z@]+|.)", re.S)              # a command, or a backslash and one character
+_ENVIRONMENT_NAME = re.compile(r"\s*\{([A-Za-z]+\*?)\}")
+_CARETS = re.compile(r"\^(?=\^)")                           # ^^5c is a backslash to TeX, ^^75 a u
+_GROUP_START = re.compile(r"\s*(?:\[[^\[\]{}]*\]\s*)*\{")
+
+
+def _forbidden(name):
+    folded = name.lower()
+    return (folded in _FORBIDDEN_FOLDED or folded.startswith(_FORBIDDEN_START)
+            or any(part in folded for part in _FORBIDDEN_PART))
+
+
+def _skip_argument(text, i):
+    """Where the argument of a command taken out ends: its [options] and {name}
+    go with it, rather than being printed (``i`` if there is none)."""
+    m = _GROUP_START.match(text, i)
+    if m is None:
+        return i
+    depth, j = 1, m.end()
+    while j < len(text):
+        ch = text[j]
+        if ch == "\\":
+            j += 2
+            continue
+        depth += {"{": 1, "}": -1}.get(ch, 0)
+        j += 1
+        if depth == 0:
+            return j
+    return i                                             # not closed: left as it is
+
+
+def _safe(text):
+    """``text`` with the commands that reach outside the document taken out."""
+    out, i = [], 0
+    while True:
+        m = _TOKEN.search(text, i)
+        if m is None:
+            out.append(text[i:])
+            break
+        out.append(text[i:m.start()])
+        i = m.end()
+        name = m.group(1)
+        if name in ("begin", "end"):
+            # \begin{name} runs the command \name (and \end{name} runs \endname): only plain
+            # names that are none of the above (\begin{\x}, \begin\x or \begin{#1} could be any).
+            arg = _ENVIRONMENT_NAME.match(text, i)
+            if arg and not _forbidden(arg.group(1).rstrip("*")):
+                out.append(m.group(0) + arg.group(0))
+                i = arg.end()
+            elif arg:
+                i = _skip_argument(text, arg.end()) if name == "begin" else arg.end()
+        elif (name[0].isalpha() or name[0] == "@") and _forbidden(name):
+            i = _skip_argument(text, i)
+        else:
+            out.append(m.group(0))
+    # Last, so that taking a command out cannot join two carets into ^^ (as ^\input^5c would).
+    # In mathematics ^{}{}^ is two empty superscripts, where ^{}^ would be a double one.
+    return _CARETS.sub("^{}{}", "".join(out))
+
+
+_OPERATOR = re.compile(r"\\DeclareMathOperator(\*?)\s*(\{\s*\\[A-Za-z]+\s*\}|\\[A-Za-z]+)\s*"
+                       r"(\{(?:[^{}]|\{[^{}]*\})*\})")
+_PREAMBLE_LINES = re.compile(r"^[ \t]*\\(?:documentclass|usepackage|RequirePackage|geometry|pagestyle|"
+                             r"title|author|date)\b.*$", re.M)
+_TITLE = re.compile(r"\\maketitle\b")                       # its \title is taken out with the preamble
 
 
 def clean_body(text):
-    """The body Claude wrote, made ready for the preamble: (body, definitions
-    for the preamble)."""
-    fence = re.search(r"```[a-zA-Z]*\s*\n(.*?)(?:```|\Z)", text, re.S)
+    """The body Claude (or the user) wrote, made ready for the preamble.
+
+    Everything stays in the body, where Claude and the user see it: a whole
+    document's own definitions are moved in front of its body (its classes and
+    packages are dropped), and definitions that LaTeX takes only before
+    \\begin{document} are rewritten into ones that work anywhere."""
+    fence = re.search(r"```[a-zA-Z]*[ \t]*\n(.*?)(?:```|\Z)", text, re.S)
     if fence:
         text = fence.group(1)
-    defs = []
     doc = re.search(r"\\begin\{document\}(.*?)(?:\\end\{document\}|\Z)", text, re.S)
     if doc:
-        # A whole document after all: its own definitions are kept, the rest of its preamble is not.
-        defs += [d.strip() for d in _DEFINITION.findall(text[:doc.start()])]
-        text = doc.group(1)
-    defs += _PREAMBLE_ONLY.findall(text)
-    text = _PREAMBLE_ONLY.sub("", text)
-    text = re.sub(r"^\s*\\(?:usepackage|documentclass|geometry|pagestyle)\b.*$", "", text, flags=re.M)
+        head = text[:doc.start()]
+        head = re.sub(r"\\(?:documentclass|usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{[^}]*\}", "", head)
+        text = head + "\n" + doc.group(1)
+    text = _TITLE.sub("", _PREAMBLE_LINES.sub("", text))
+    # \DeclareMathOperator works only in the preamble; this does the same anywhere.
+    text = _OPERATOR.sub(lambda m: "\\DeclareRobustCommand{%s}{\\operatorname%s%s}" % (
+        m.group(2).strip("{} \t"), m.group(1), m.group(3)), text)
     # \newcommand in the body would stop at a name the preamble defines already.
     text = re.sub(r"\\newcommand(\*?)", r"\\DeclareRobustCommand\1", text)
-    text = _OUTSIDE.sub("", text)
-    defs = [_OUTSIDE.sub("", d) for d in defs if not d.lstrip().startswith(("\\usepackage", "\\documentclass"))]
-    return text.strip() + "\n", "\n".join(defs)
+    text = _safe(text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
 
 
-def document(body, defs, size_pt, sheet):
+def document(body, size_pt, sheet):
     """The LaTeX source for a body: (source, line of the source the body starts on)."""
     geometry, _ = layout(size_pt, sheet)
     unicode = "\n".join(r"\DeclareUnicodeCharacter{%04X}{\ensuremath{%s}}" % (ord(c), cmd)
                         for c, cmd in UNICODE.items())
-    head = PREAMBLE % dict(geometry, defs=defs, macros=MACROS, unicode=unicode)
+    head = PREAMBLE % dict(geometry, macros=MACROS, unicode=unicode)
     return head + body + "\\end{document}\n", head.count("\n") + 1
 
 
@@ -194,6 +291,11 @@ def question_blocks(files, text):
         blocks.append({"type": "text", "text": "Questions:\n\n" + text.strip()[:MAX_TEXT]})
     if not blocks:
         raise SolveError("Choose a file with the questions, or type them in.")
+    sent = sum(len(b["source"]["data"]) if "source" in b else len(b["text"].encode("utf-8")) for b in blocks)
+    if sent > MAX_REQUEST:
+        raise SolveError(f"The questions are too large to send at once: about {sent / 2**20:.0f} MB as sent, "
+                         f"and Anthropic takes {MAX_REQUEST // 2**20} MB at most. Send fewer pages at a time "
+                         "(a PDF grows by a third as it is sent).")
     return blocks
 
 
@@ -211,11 +313,18 @@ def _picture(data, name):
     try:
         with Image.open(io.BytesIO(data)) as im:
             im.load()
-            from PIL import ImageOps
             im = ImageOps.exif_transpose(im)
-            if im.mode not in ("RGB", "L"):
+            if im.mode.startswith("I") or im.mode == "F":
+                # 16-bit (or deeper) greys: scaled to 8 bits, not clipped (which turns it all white).
+                grey = np.asarray(im, dtype=np.float64)
+                top = float(grey.max()) if grey.size else 0.0
+                if top > 255:
+                    grey = grey * (255.0 / top)
+                im = Image.fromarray(np.clip(grey, 0, 255).astype(np.uint8), "L")
+            elif im.mode not in ("RGB", "L"):
                 back = Image.new("RGB", im.size, "white")
-                back.paste(im.convert("RGBA"), mask=im.convert("RGBA").split()[3])
+                rgba = im.convert("RGBA")
+                back.paste(rgba, mask=rgba.split()[3])
                 im = back
             im.thumbnail((IMAGE_SIDE, IMAGE_SIDE))
             buf = io.BytesIO()
@@ -225,58 +334,139 @@ def _picture(data, name):
     return base64.standard_b64encode(buf.getvalue()).decode("ascii")
 
 
-def cost(usage, model):
-    """Dollars a response cost, by Anthropic's list prices."""
-    price_in, price_out = PRICES.get(model, PRICES[MODEL])
+def _tokens_cost(usage, model):
+    price_in, price_out = PRICES.get(model or MODEL, PRICES[MODEL])
     get = lambda key: getattr(usage, key, None) or 0                      # noqa: E731
     tokens_in = get("input_tokens") + 1.25 * get("cache_creation_input_tokens") + 0.1 * get("cache_read_input_tokens")
     return (tokens_in * price_in + get("output_tokens") * price_out) / 1e6
 
 
+def cost(usage, model):
+    """Dollars a response cost, by Anthropic's list prices.  After a fallback to
+    another model, ``usage.iterations`` holds each attempt (the declined one
+    too), each billed at its own model's price; the top-level usage holds only
+    the attempt that answered."""
+    tries = [it for it in (getattr(usage, "iterations", None) or [])
+             if getattr(it, "type", None) in ("message", "fallback_message")]
+    if tries:
+        return sum(_tokens_cost(it, getattr(it, "model", None) or MODEL) for it in tries)
+    return _tokens_cost(usage, model)
+
+
 def _ask(client, system, content, effort, progress, stopped):
-    """One streamed request: (the text of the reply, dollars)."""
-    written, kind = 0, None
-    with client.beta.messages.stream(
-            model=MODEL, max_tokens=MAX_TOKENS, system=system,
-            thinking={"type": "adaptive"}, output_config={"effort": effort},
-            messages=[{"role": "user", "content": content}],
-            betas=[FALLBACKS], fallbacks="default") as stream:
-        for event in stream:
-            if stopped():
-                raise Stopped()
-            if event.type == "content_block_start":
-                kind = event.content_block.type
-                if kind in ("thinking", "redacted_thinking"):
-                    progress("thinking", written)
-            elif event.type == "text":
-                written += len(event.text)
-                progress("writing", written)
-        final = stream.get_final_message()
+    """One streamed request: (the text of the reply, dollars, whether it was cut
+    off at MAX_TOKENS).
+
+    The request runs in a thread of its own, so that Stop works at once, even
+    while Claude thinks and nothing arrives (the stream then carries only
+    pings, which the library does not pass on)."""
+    box, done = {}, threading.Event()
+
+    def work():
+        written = 0
+        try:
+            with client.beta.messages.stream(
+                    model=MODEL, max_tokens=MAX_TOKENS, system=system,
+                    thinking={"type": "adaptive"}, output_config={"effort": effort},
+                    messages=[{"role": "user", "content": content}],
+                    betas=[FALLBACKS], fallbacks="default") as stream:
+                box["stream"] = stream
+                for event in stream:
+                    if box.get("abandoned"):
+                        return
+                    if event.type == "message_start":
+                        box["started"] = event.message
+                    elif event.type == "content_block_start":
+                        if event.content_block.type in ("thinking", "redacted_thinking"):
+                            progress("thinking", written)
+                    elif event.type == "text":
+                        written += len(event.text)
+                        progress("writing", written)
+                box["final"] = stream.get_final_message()
+        except BaseException as exc:                     # noqa: BLE001 - handed to the caller
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=work, daemon=True).start()
+    while not done.wait(0.2):
+        if stopped():
+            box["abandoned"] = True
+            stream = box.get("stream")
+            if stream is not None:
+                threading.Thread(target=_close, args=(stream,), daemon=True).start()
+            raise Stopped(_least_cost(box))
+    if stopped():
+        raise Stopped(_least_cost(box) if "final" not in box else cost(box["final"].usage, box["final"].model))
+    if "error" in box:
+        error = box["error"]
+        try:
+            error.dollars = _least_cost(box)      # a reply that broke off is paid for all the same
+        except Exception:                         # noqa: BLE001 - only the estimate is lost
+            pass
+        raise error
+    final = box["final"]
     dollars = cost(final.usage, getattr(final, "model", MODEL))
     if final.stop_reason == "refusal":
         details = getattr(final, "stop_details", None)
         why = getattr(details, "explanation", None) if details else None
-        raise SolveError("Claude declined to answer these questions." + (f" ({why})" if why else ""))
-    if final.stop_reason == "max_tokens":
-        raise SolveError("The answers were too long to finish in one go. Send fewer questions at a time.")
+        raise SolveError("Claude declined to answer these questions." + (f" ({why})" if why else ""), dollars)
     text = "".join(b.text for b in final.content if b.type == "text")
     if not text.strip():
-        raise SolveError("Claude sent back no answers. Try again.")
-    return text, dollars
+        raise SolveError("Claude sent back no answers. Try again.", dollars)
+    return text, dollars, final.stop_reason == "max_tokens"
+
+
+def _close(stream):
+    try:
+        stream.close()
+    except Exception:                                    # noqa: BLE001 - it is being given up anyway
+        pass
+
+
+def _least_cost(box):
+    """What a request cut off costs at least: the questions it had read."""
+    started = box.get("started")
+    if started is None:
+        return 0.0
+    usage = started.usage
+    price_in, _ = PRICES.get(getattr(started, "model", None) or MODEL, PRICES[MODEL])
+    get = lambda key: getattr(usage, key, None) or 0                      # noqa: E731
+    return (get("input_tokens") + 1.25 * get("cache_creation_input_tokens")
+            + 0.1 * get("cache_read_input_tokens")) * price_in / 1e6
+
+
+_SECTION = re.compile(r"\\section\*?\s*\{")
+
+
+def _complete_part(text):
+    """An answer cut off at MAX_TOKENS, up to its last whole question:
+    (text, title of the last whole question or None)."""
+    starts = [m.start() for m in _SECTION.finditer(text)]
+    if len(starts) < 2:
+        return text, None
+    kept = text[:starts[-1]]
+    title = re.search(r"\{([^{}]*)\}", text[starts[-2]:starts[-1]])
+    return kept, (title.group(1).strip() if title else None)
 
 
 def solve(client, blocks, copy_questions, size_pt, sheet, progress, stopped):
-    """Ask Claude for the answers: (body, definitions, dollars)."""
+    """Ask Claude for the answers: (body, dollars, a note for the user or None)."""
     _, chars = layout(size_pt, sheet)
     system = SYSTEM.format(chars=chars, math=max(12, int(chars * 0.6)), copy=COPY[bool(copy_questions)])
     content = list(blocks) + [{"type": "text", "text": "Solve these questions."}]
-    text, dollars = _ask(client, system, content, EFFORT, progress, stopped)
-    body, defs = clean_body(text)
-    return body, defs, dollars
+    text, dollars, cut = _ask(client, system, content, EFFORT, progress, stopped)
+    note = None
+    if cut:
+        text, last = _complete_part(text)
+        note = (f"Claude ran out of room after {last}: send the questions after it again, on their own."
+                if last else "Claude ran out of room, so the end of the answers is missing: "
+                             "send fewer questions at a time.")
+    return clean_body(text), dollars, note
 
 
 def fix(client, body, errors, wide, size_pt, sheet, progress, stopped):
-    """Ask Claude to mend a body LaTeX stopped at: (body, definitions, dollars)."""
+    """Ask Claude to mend a body LaTeX stopped at: (body, dollars)."""
     _, chars = layout(size_pt, sheet)
     lines = body.splitlines()
 
@@ -284,9 +474,9 @@ def fix(client, body, errors, wide, size_pt, sheet, progress, stopped):
         return f" Line {n} reads: {lines[n - 1].strip()[:200]}" if n and 0 < n <= len(lines) else ""
     found = [f"- {msg}{show(n)}" for n, msg in errors]
     found += [f"- Line {n} is {pt:.0f}pt too wide for the page.{show(n)}" for n, pt in wide]
-    numbered = "\n".join(f"{i + 1:4d}  {line}" for i, line in enumerate(lines))
-    content = [{"type": "text", "text": "Problems:\n" + "\n".join(found) +
-                "\n\nThe body, with line numbers for reference (do not include the numbers):\n\n" + numbered}]
-    text, dollars = _ask(client, FIX_SYSTEM.format(chars=chars), content, FIX_EFFORT, progress, stopped)
-    new_body, defs = clean_body(re.sub(r"^ {0,3}\d{1,4}  ", "", text, flags=re.M))
-    return new_body, defs, dollars
+    content = [{"type": "text", "text": "Problems (line numbers count the lines of the body from 1):\n"
+                + "\n".join(found) + "\n\nThe body:\n\n" + body}]
+    text, dollars, cut = _ask(client, FIX_SYSTEM.format(chars=chars), content, FIX_EFFORT, progress, stopped)
+    if cut:
+        raise SolveError("Claude's correction was too long to finish.", dollars)
+    return clean_body(text), dollars

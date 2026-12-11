@@ -617,6 +617,13 @@ def install():
         start_app(root)
 
 
+def tex_elsewhere():
+    """Where the app keeps the LaTeX it downloads when the app's own folder has
+    spaces or letters outside ASCII in its path (see hwlib/tex.py, folder)."""
+    base = os.environ.get("ProgramData")
+    return os.path.join(base, "HandwritingApp", "tex") if base and WINDOWS else None
+
+
 def uninstall():
     root = install_dir()
     before = registered_dir()
@@ -675,6 +682,13 @@ def uninstall():
                     pass
         if not keep:
             shutil.rmtree(root, ignore_errors=True)
+    other = tex_elsewhere()
+    if other and os.path.isdir(other):
+        shutil.rmtree(other, ignore_errors=True)
+        try:
+            os.rmdir(os.path.dirname(other))
+        except OSError:
+            pass
     say("Removed.")
     if keep:
         say(f"Your handwriting profiles were kept in {os.path.join(root, 'data')}")

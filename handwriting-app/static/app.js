@@ -5,7 +5,11 @@ let lastInput = null;
 let previewUrl = null;
 
 async function api(path, options = {}) {
-  const res = await fetch(path, options);
+  // The app does what costs money only for its own page, which says so in this header
+  // (a page of another site cannot add it).
+  const headers = new Headers(options.headers || {});
+  headers.set("X-Handwriting-App", "page");
+  const res = await fetch(path, { ...options, headers });
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
     try { message = (await res.json()).error || message; } catch (_) { /* not JSON */ }
@@ -132,7 +136,8 @@ async function showProfile() {
     return tile;
   }));
   $("convert").disabled = p.glyphs === 0;
-  if (!solveRun) $("solve").disabled = p.glyphs === 0;
+  profileGlyphs = p.glyphs;
+  solveButtons();
 }
 
 $("profile-select").onchange = (e) => {
@@ -640,11 +645,15 @@ function sizeSnippet() {
   const margin = parseFloat($("size-margin").value);
   const k = target / base;
   const inches = (v) => `${(v / k).toFixed(3)}in`;
+  // The header and the page number stay inside the margins, as on a full-size page.
+  const marginPt = (margin * 72) / k;
+  const headsep = Math.min(25 / k, 0.4 * marginPt), footskip = Math.min(30 / k, 0.6 * marginPt);
   $("size-snippet").textContent =
     `% Written at ${target}pt: LaTeX lays the text out on a small page, and\n` +
     `% LaTeX to Handwriting writes that page on a full ${$("size-sheet").selectedOptions[0].text} sheet.\n` +
     "\\usepackage{geometry}\n" +
-    `\\geometry{paperwidth=${inches(w)}, paperheight=${inches(h)}, margin=${inches(margin)}}`;
+    `\\geometry{paperwidth=${inches(w)}, paperheight=${inches(h)}, margin=${inches(margin)},\n` +
+    `          headsep=${headsep.toFixed(2)}pt, footskip=${footskip.toFixed(2)}pt}`;
   const words = Math.max(1, Math.round((w - 2 * margin) * 72 / k / (0.5 * base) / 6));
   $("size-note").textContent = k < 1.2
     ? "That is about the size of your text already: the app writes it as it is."
@@ -667,10 +676,17 @@ function sizeReport(report) {
   if (!report.text_size) return "";
   const base = LATEX_SIZES.reduce((a, b) => (Math.abs(b - report.text_size) < Math.abs(a - report.text_size) ? b : a));
   if (Math.abs(base - report.text_size) < 0.4) { $("size-base").value = String(base); sizeSnippet(); }
-  if (report.enlarged) {
+  const others = report.other_scale
+    ? ` (${report.other_scale} page${report.other_scale === 1 ? " is" : "s are"} at another size)` : "";
+  if (report.scale > 1.01) {
     return `The page${report.enlarged === 1 ? " was" : "s were"} enlarged to a full sheet: ` +
-           `the writing is about ${Math.round(report.written_size)}pt.`;
+           `the writing is about ${Math.round(report.written_size)}pt${others}.`;
   }
+  if (report.scale < 0.99) {
+    return `The page${report.shrunk === 1 ? " was" : "s were"} made smaller to fit the sheet: ` +
+           `the writing is about ${Math.round(report.written_size)}pt${others}.`;
+  }
+  if (others) return `Some pages were resized to fit the sheet${others}.`;
   return report.text_size < 20
     ? `The text is about ${Math.round(report.text_size)}pt. To write it larger, see “Writing size” below.`
     : "";
@@ -678,8 +694,23 @@ function sizeReport(report) {
 
 /* ---------- solving questions ---------- */
 let solveRun = null;                 // id of the run shown
+let solveWorking = false;            // a run is at work: no second one is started
+let profileGlyphs = 0;               // samples in the profile chosen: none, no solving
 let solverTimer = null;
 const MB = (n) => Math.round(n / 1048576);
+
+function solveButtons() {
+  $("solve").disabled = solveWorking || !current || profileGlyphs === 0;
+  $("solve-retypeset").disabled = solveWorking || !current || profileGlyphs === 0;
+}
+
+function runLabel(r) {
+  const when = r.created ? new Date(r.created * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
+  const what = { working: "working", stopped: "stopped", failed: "did not work" }[r.state];
+  let title = r.title || "typed questions";
+  if (title.length > 60) title = title.slice(0, 59).trimEnd() + "…";
+  return `${when} · ${title}${what ? ` (${what})` : ""}`;
+}
 
 async function loadSolver() {
   clearTimeout(solverTimer);
@@ -709,8 +740,21 @@ async function loadSolver() {
   $("latex-status").textContent = text;
   $("latex-get").hidden = L.ready || L.downloading;
   if (L.downloading) solverTimer = setTimeout(loadSolver, 1500);
-  if (s.running && !solveRun) follow(s.running);              // the page was reloaded during a run
+  // Earlier answers, newest first: they are kept on this computer (the last ten).
+  const pick = $("solve-history");
+  const runs = s.runs || [];
+  pick.replaceChildren(...runs.map((r) => {
+    const o = document.createElement("option");
+    o.value = r.id; o.textContent = runLabel(r);
+    return o;
+  }));
+  $("solve-history-row").hidden = runs.length < 2;
+  // After a reload: the run at work, or else the answers made last.
+  if (!solveRun && (s.running || s.latest)) follow(s.running || s.latest);
+  if (solveRun) pick.value = solveRun;
 }
+
+$("solve-history").onchange = (e) => { if (e.target.value) follow(e.target.value); };
 
 $("claude-key-save").onclick = (e) => busy(e.target, "Checking…", async () => {
   const key = $("claude-key").value.trim();
@@ -744,6 +788,13 @@ function convertForm(form) {
   return form;
 }
 
+/** The options chosen on the page now, for writing answers again. */
+function solveOptions() {
+  return { profile: current, ink: $("opt-ink").value, paper: $("opt-paper").value,
+           messiness: $("opt-mess").value, dpi: $("opt-dpi").value, page_size: $("opt-page").value,
+           size: $("solve-size").value, copy: $("solve-copy").checked };
+}
+
 $("solve").onclick = (e) => busy(e.target, "Sending…", async () => {
   const files = [...$("questions-file").files];
   const typed = $("questions-text").value.trim();
@@ -756,8 +807,9 @@ $("solve").onclick = (e) => busy(e.target, "Sending…", async () => {
   try {
     const run = await getJSON("/api/solve", { method: "POST", body: form });
     follow(run.id);
+    loadSolver();
   } catch (err) { status($("solve-status"), err.message, true); }
-});
+}).finally(solveButtons);
 
 $("solve-stop").onclick = (e) => busy(e.target, "Stopping…", async () => {
   if (solveRun) await api(`/api/solve/${solveRun}/stop`, { method: "POST" }).catch(() => {});
@@ -766,41 +818,60 @@ $("solve-stop").onclick = (e) => busy(e.target, "Stopping…", async () => {
 $("solve-retypeset").onclick = (e) => busy(e.target, "Starting…", async () => {
   if (!solveRun) return;
   try {
-    await api(`/api/solve/${solveRun}/typeset`, { method: "POST", headers: { "Content-Type": "application/json" },
-                                                  body: JSON.stringify({ body: $("solve-body").value }) });
+    await api(`/api/solve/${solveRun}/typeset`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body: $("solve-body").value, options: solveOptions() }) });
     follow(solveRun);
   } catch (err) { status($("solve-status"), err.message, true); }
-});
+}).finally(solveButtons);
 
 function dollars(run) {
   return run.dollars >= 0.005 ? ` Claude's work cost about $${run.dollars.toFixed(2)}.` : "";
 }
 
 function follow(id) {
+  if (solveRun !== id) {
+    $("solve-result").hidden = true;            // the files of another run are not shown under this one
+    $("solve-body").value = "";
+  }
   solveRun = id;
+  if ($("solve-history").value !== id) $("solve-history").value = id;
   clearTimeout(follow.timer);
   const out = $("solve-status");
+  let misses = 0, sawWorking = false;
   const tick = async () => {
     let run;
     try { run = await getJSON(`/api/solve/${id}`); } catch (err) {
+      if (solveRun !== id) return;
+      if (err.status === undefined && misses < 100) {          // the app did not answer: try again
+        misses += 1;
+        status(out, "Waiting for the app to answer…");
+        follow.timer = setTimeout(tick, Math.min(1000 * misses, 5000));
+        return;
+      }
       out.classList.remove("working");
       $("solve-stop").hidden = true;
-      $("solve").disabled = false;
-      return status(out, err.status === 404 ? "This run was lost: the app was restarted." : err.message, true);
+      $("solve-body").readOnly = false;
+      solveWorking = false;
+      solveButtons();
+      return status(out, err.message, true);
     }
+    misses = 0;
     if (solveRun !== id) return;
     const working = run.state === "working";
-    $("solve").disabled = working;
-    $("solve-retypeset").disabled = working;
+    solveWorking = working;
+    solveButtons();
     $("solve-stop").hidden = !working;
+    $("solve-body").readOnly = working;          // what is being typeset is not changed meanwhile
     out.classList.toggle("working", working);
     if (working) {
+      sawWorking = true;
       status(out, run.step + (run.detail ? ` · ${run.detail}` : "") + (run.dollars >= 0.005 ? ` · about $${run.dollars.toFixed(2)} so far` : ""));
       follow.timer = setTimeout(tick, 1200);
       return;
     }
     showRun(run);
-    loadSolver();
+    if (sawWorking) loadSolver();                              // the list shows how it ended
   };
   tick();
 }
@@ -831,7 +902,9 @@ function showRun(run) {
     text += run.retyped ? " Claude was not asked again, so this cost nothing." : dollars(run);
     status(out, text + (run.warning ? " " + run.warning : ""), Boolean(run.warning));
   } else if (run.state === "stopped") {
-    status(out, "Stopped." + (run.retyped ? "" : dollars(run)));
+    status(out, (run.error || "Stopped.") + (run.retyped ? "" : dollars(run)) +
+                (run.body ? " The LaTeX Claude wrote is below: you can typeset it." : ""), Boolean(run.error));
+    if (run.body && !files.includes("handwritten")) $("solve-edit").open = true;
   } else {
     status(out, (run.error || "It did not work.") + (run.retyped ? "" : dollars(run)), true);
     if (run.body) $("solve-edit").open = true;

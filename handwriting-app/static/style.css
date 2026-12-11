@@ -93,3 +93,7 @@ textarea { font: inherit; width: 100%; padding: 8px 10px; border-radius: 7px; bo
 #solve-status.working::before { content: ""; display: inline-block; width: .7em; height: .7em; margin-right: .5em;
   border-radius: 50%; border: 2px solid var(--accent); border-right-color: transparent; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* The list of earlier answers: a long question title must not make the page wider than the window. */
+#solve-history-row label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+#solve-history { min-width: 0; max-width: 100%; text-overflow: ellipsis; }

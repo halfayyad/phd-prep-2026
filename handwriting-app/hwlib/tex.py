@@ -4,7 +4,9 @@ The app uses a LaTeX already on the computer (MiKTeX, TeX Live) when it finds
 one that works.  Otherwise it downloads TinyTeX, a small TeX Live, once, into
 a folder of its own beside the app.
 """
+import errno
 import glob
+import http.client
 import os
 import re
 import shutil
@@ -23,7 +25,10 @@ TINYTEX = ("v2026.03", "v2026.02", "v2026.01")
 TINYTEX_URL = "https://github.com/rstudio/tinytex-releases/releases/download/{0}/TinyTeX-1-{0}.{1}"
 WINDOWS = os.name == "nt"
 DOWNLOAD_MB = 122 if WINDOWS else 92 if sys.platform == "darwin" else 71
+SPACE_MB = 500 if WINDOWS else 400           # free space it needs: the download, and then unpacked beside it
 NO_WINDOW = 0x08000000                       # CREATE_NO_WINDOW: no console flashes up on Windows
+MAX_OUTPUT = 100 * 2**20                     # bytes of log and PDF: more is a document that never ends
+CHECK_SECONDS = 600                          # MiKTeX may first install what CHECK needs, or build a format
 
 # What a document needs to be typeset: checked once for each LaTeX found.
 PACKAGES = ("amsmath", "amssymb", "amsthm", "bm", "geometry")
@@ -38,6 +43,27 @@ $\mathbb{R}\ \bm{x}$ \[ \int_0^1 x\,dx = \tfrac12 \]
 
 class TexError(Exception):
     """Something the user can read: why LaTeX could not be had or run."""
+
+
+class Stopped(Exception):
+    """The user stopped the run while LaTeX was working."""
+
+
+def folder(app_dir):
+    """Where the app keeps the TinyTeX it downloads: beside the app, unless that
+    path has spaces or letters outside ASCII (a Windows user name can), which
+    TeX Live on Windows does not cope with; then in ProgramData, as TinyTeX's
+    own installer does."""
+    beside = os.path.join(app_dir, "tex")
+    if WINDOWS and not _plain(beside):
+        base = os.environ.get("ProgramData")
+        if base and _plain(base):
+            return os.path.join(base, "HandwritingApp", "tex")
+    return beside
+
+
+def _plain(path):
+    return re.fullmatch(r"[!-~]+", path) is not None
 
 
 def _exe(name):
@@ -80,37 +106,99 @@ def system_engines():
     return out
 
 
-def run_latex(engine, source, folder, timeout=180):
-    """Typeset ``source`` in ``folder``: (PDF bytes or None, log text)."""
-    for old in ("answers.pdf", "answers.log", "answers.aux"):
-        try:
-            os.remove(os.path.join(folder, old))
-        except OSError:
-            pass
-    with open(os.path.join(folder, "answers.tex"), "w", encoding="utf-8") as f:
-        f.write(source)
-    # TeX Live reads these: no shell commands, and no files read or written
-    # outside its own trees and this folder.  (MiKTeX has them off already.)
-    env = dict(os.environ, openin_any="p", openout_any="p", shell_escape="f")
-    cmd = [engine, "-interaction=nonstopmode", "-no-shell-escape", "-file-line-error", "answers.tex"]
+def _environment():
+    """The environment LaTeX runs in: it may not run other programs, or read or
+    write files outside its own trees and the folder it works in."""
+    env = dict(os.environ, openin_any="p", openout_any="p", shell_escape="f")       # TeX Live
+    # MiKTeX: each setting is looked up for the program's own names first, then for all.
+    for app in ("PDFLATEX", "PDFTEX", "LATEX", "TEX", "ETEX", "MIKTEX", ""):
+        for value in ("ALLOWUNSAFEINPUTFILES", "ALLOWUNSAFEOUTPUTFILES"):
+            env["_".join(filter(None, ("MIKTEX", app, "CORE", value)))] = "false"
+    env["MIKTEX_ALLOWUNSAFEINPUTFILES"] = env["MIKTEX_ALLOWUNSAFEOUTPUTFILES"] = "false"
+    return env
+
+
+def _size(path):
     try:
-        run = subprocess.run(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
-                             creationflags=NO_WINDOW if WINDOWS else 0)
-    except subprocess.TimeoutExpired:
-        return None, "! LaTeX did not finish within %d seconds." % timeout
-    except OSError as exc:
-        raise TexError(f"LaTeX could not be started ({exc}).") from None
-    try:
-        with open(os.path.join(folder, "answers.log"), encoding="utf-8", errors="replace") as f:
-            log = f.read()
+        return os.path.getsize(path)
     except OSError:
-        log = run.stdout.decode("utf-8", "replace")
-    pdf = os.path.join(folder, "answers.pdf")
-    if os.path.isfile(pdf) and os.path.getsize(pdf) > 0:
-        with open(pdf, "rb") as f:
-            return f.read(), log
-    return None, log
+        return 0
+
+
+def _end(proc):
+    """Stop a LaTeX run, and on Windows whatever it started (MiKTeX's programs
+    start the engine as a program of its own)."""
+    if proc.poll() is not None:
+        return
+    if WINDOWS:
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+                           creationflags=NO_WINDOW)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.kill()
+        proc.wait(20)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_latex(engine, source, timeout=180, stopped=None):
+    """Typeset ``source``: (PDF bytes or None, log text).
+
+    LaTeX works in a new, empty folder of its own, so there is nothing beside
+    the document for it to read.  Raises Stopped when ``stopped()`` turns
+    true, and TexError when LaTeX cannot be started or does not finish."""
+    folder = tempfile.mkdtemp(prefix="hw-tex-")
+    try:
+        with open(os.path.join(folder, "answers.tex"), "w", encoding="utf-8") as f:
+            f.write(source)
+        cmd = [engine, "-interaction=nonstopmode", "-no-shell-escape", "-file-line-error"]
+        if "miktex" in engine.lower():
+            cmd.append("--enable-installer")    # a package it lacks is fetched, not asked about in a window
+        cmd.append("answers.tex")
+        log_path, pdf_path = os.path.join(folder, "answers.log"), os.path.join(folder, "answers.pdf")
+        said_path = os.path.join(folder, "terminal.txt")      # what it says before it has a log, if it fails
+        try:
+            with open(said_path, "wb") as said:
+                proc = subprocess.Popen(cmd, cwd=folder, env=_environment(), stdin=subprocess.DEVNULL,
+                                        stdout=said, stderr=subprocess.STDOUT,
+                                        creationflags=NO_WINDOW if WINDOWS else 0)
+        except OSError as exc:
+            raise TexError(f"LaTeX could not be started ({exc}).") from None
+        try:
+            waited = 0.0
+            while True:
+                try:
+                    proc.wait(0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    waited += 0.25
+                if stopped is not None and stopped():
+                    raise Stopped()
+                if waited > timeout:
+                    raise TexError(f"LaTeX did not finish within {timeout // 60} minutes, so it was stopped. "
+                                   "The LaTeX may go round in a loop: check it, or try again.")
+                if _size(log_path) + _size(pdf_path) + _size(said_path) > MAX_OUTPUT:
+                    raise TexError("LaTeX kept writing without end, so it was stopped. "
+                                   "The LaTeX may go round in a loop: check it.")
+        finally:
+            _end(proc)
+        log = ""
+        for path in (log_path, said_path):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    log = f.read() if path == log_path else f.read()[-20000:]
+                break
+            except OSError:
+                pass
+        if _size(pdf_path) > 0:
+            with open(pdf_path, "rb") as f:
+                return f.read(), log
+        return None, log
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def problems(log, first_line=1, limit=5):
@@ -144,27 +232,36 @@ class Latex:
     def __init__(self, folder):
         self.folder = folder                  # where TinyTeX goes
         self._lock = threading.Lock()
+        self._check_lock = threading.Lock()   # one LaTeX tried out at a time
         self._checked = {}                    # engine path -> works
         self.download = None                  # {"state", "done", "total", "error"} while/after fetching
 
-    def check(self, engine):
-        """Whether ``engine`` typesets the packages the answers use."""
-        if engine not in self._checked:
-            with tempfile.TemporaryDirectory(prefix="hw-check-") as tmp:
+    def check(self, engine, stopped=None):
+        """Whether ``engine`` typesets the packages the answers use.  Raises
+        Stopped (and is asked again next time) when ``stopped()`` turns true."""
+        if engine in self._checked:
+            return self._checked[engine]
+        while not self._check_lock.acquire(timeout=0.25):       # another run is trying it out
+            if stopped is not None and stopped():
+                raise Stopped()
+        try:
+            if engine not in self._checked:
                 try:
-                    pdf, _ = run_latex(engine, CHECK, tmp, timeout=120)
+                    pdf, _ = run_latex(engine, CHECK, timeout=CHECK_SECONDS, stopped=stopped)
                 except TexError:
                     pdf = None
-            self._checked[engine] = pdf is not None
-        return self._checked[engine]
+                self._checked[engine] = pdf is not None
+            return self._checked[engine]
+        finally:
+            self._check_lock.release()
 
-    def engine(self):
+    def engine(self, stopped=None):
         """(pdflatex path, "own" or "system"), or (None, None) when there is none."""
         own = own_engine(self.folder)
-        if own and self.check(own):
+        if own and self.check(own, stopped):
             return own, "own"
         for path in system_engines():
-            if self.check(path):
+            if self.check(path, stopped):
                 return path, "system"
         return None, None
 
@@ -208,21 +305,28 @@ class Latex:
     def _fetch(self, state):
         try:
             os.makedirs(self.folder, exist_ok=True)
+            for old in glob.glob(os.path.join(self.folder, "unpack-*")):     # left by a run that was cut off
+                shutil.rmtree(old, ignore_errors=True)
             archive = self._get_archive(state)
             state.update(step="unpack", done=0, total=1)
             work = tempfile.mkdtemp(prefix="unpack-", dir=self.folder)
             try:
-                top = _unpack(archive, work, state)
-                dest = os.path.join(self.folder, top)
-                if os.path.exists(dest):
-                    shutil.rmtree(dest, ignore_errors=True)
-                os.replace(os.path.join(work, top), dest)
+                try:
+                    top = _unpack(archive, work, state)
+                except OSError as exc:          # the archive is kept: no new download after freeing space
+                    raise _disk_error(exc, "LaTeX could not be unpacked") from None
+                except Exception as exc:        # a damaged archive: downloaded again next time
+                    _remove(archive)
+                    if isinstance(exc, TexError):
+                        raise
+                    raise TexError("The LaTeX download is damaged. Try again.") from None
+                try:
+                    _move_into_place(os.path.join(work, top), os.path.join(self.folder, top))
+                except OSError as exc:
+                    raise _disk_error(exc, "LaTeX could not be put in place") from None
             finally:
                 shutil.rmtree(work, ignore_errors=True)
-                try:
-                    os.remove(archive)
-                except OSError:
-                    pass
+            _remove(archive)
             engine = own_engine(self.folder)
             self._checked.pop(engine, None)
             if not engine or not self.check(engine):
@@ -234,32 +338,88 @@ class Latex:
             state.update(state="failed", error=f"LaTeX could not be set up: {exc}")
 
     def _get_archive(self, state):
+        """The TinyTeX archive: one downloaded whole before, or a new download."""
         ext = "zip" if WINDOWS else "tgz" if sys.platform == "darwin" else "tar.gz"
+        for version in TINYTEX:
+            kept = os.path.join(self.folder, f"TinyTeX-1-{version}.{ext}")
+            if os.path.isfile(kept) and _size(kept) >= 10 * 2**20:
+                state.update(done=_size(kept), total=_size(kept))
+                return kept
+        try:
+            free = shutil.disk_usage(self.folder).free
+        except OSError:
+            free = None
+        if free is not None and free < SPACE_MB * 2**20:
+            raise TexError(f"There is not enough free space on the disk for LaTeX: it needs about {SPACE_MB} MB, "
+                           f"and {free / 2**20:.0f} MB are free. Free some space and try again.")
         part = os.path.join(self.folder, "tinytex.download")
         last = None
-        for version in TINYTEX:
-            try:
-                with urllib.request.urlopen(TINYTEX_URL.format(version, ext), timeout=60) as res, \
-                        open(part, "wb") as out:
-                    state["total"] = int(res.headers.get("Content-Length") or state["total"])
-                    state["done"] = 0
-                    while True:
-                        chunk = res.read(1 << 20)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        state["done"] += len(chunk)
-                if state["done"] < 10 * 2**20:
-                    raise TexError("The LaTeX download was cut short. Try again.")
-                return part
-            except urllib.error.HTTPError as exc:
-                last = exc
-                if exc.code != 404:
-                    break
-            except (urllib.error.URLError, OSError) as exc:
-                raise TexError("LaTeX could not be downloaded: check the internet connection "
-                               f"and try again ({getattr(exc, 'reason', exc)}).") from None
-        raise TexError(f"LaTeX could not be downloaded ({last}).")
+        try:
+            for version in TINYTEX:
+                try:
+                    with urllib.request.urlopen(TINYTEX_URL.format(version, ext), timeout=60) as res, \
+                            open(part, "wb") as out:
+                        length = int(res.headers.get("Content-Length") or 0)
+                        state["total"] = length or state["total"]
+                        state["done"] = 0
+                        while True:
+                            chunk = res.read(1 << 20)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            state["done"] += len(chunk)
+                    if state["done"] < 10 * 2**20 or (length and state["done"] != length):
+                        raise TexError("The LaTeX download was cut short. Try again.")
+                    kept = os.path.join(self.folder, f"TinyTeX-1-{version}.{ext}")
+                    os.replace(part, kept)
+                    return kept
+                except urllib.error.HTTPError as exc:
+                    last = exc
+                    if exc.code != 404:
+                        break
+                except http.client.HTTPException:            # the connection ended before the end of the file
+                    raise TexError("The LaTeX download was cut short. Try again.") from None
+                except OSError as exc:
+                    if _disk_full(exc):
+                        raise _disk_error(exc, "LaTeX could not be downloaded") from None
+                    raise TexError("LaTeX could not be downloaded: check the internet connection "
+                                   f"and try again ({getattr(exc, 'reason', exc)}).") from None
+            raise TexError(f"LaTeX could not be downloaded ({last}).")
+        finally:
+            _remove(part)
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _disk_full(exc):
+    return isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+
+
+def _disk_error(exc, what):
+    if _disk_full(exc):
+        return TexError(f"There is not enough free space on the disk for LaTeX: it needs about {SPACE_MB} MB. "
+                        "Free some space and try again.")
+    return TexError(f"{what} ({exc}). Try again.")
+
+
+def _move_into_place(source, dest, seconds=30):
+    """Move the unpacked TinyTeX to where it is used.  On Windows a virus
+    scanner can hold new files for a while, so a refused move is tried again."""
+    for waited in range(seconds + 1):
+        try:
+            if os.path.exists(dest):
+                shutil.rmtree(dest)
+            os.replace(source, dest)
+            return
+        except OSError as exc:
+            if _disk_full(exc) or waited == seconds:
+                raise
+            time.sleep(1)
 
 
 def _unpack(archive, dest, state):

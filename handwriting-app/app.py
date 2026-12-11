@@ -52,7 +52,7 @@ BROUGHT = os.path.join(DATA, "brought-over.txt")  # the installer adds the profi
 # data folder, which is kept when the app is removed).
 CLAUDE_KEY = os.path.join(DATA, "claude.json")
 SOLUTIONS = os.path.join(DATA, "solutions")
-TEX = os.environ.get("HW_TEX", os.path.join(HERE, "tex"))
+TEX = os.environ.get("HW_TEX") or tex.folder(HERE)
 
 # On Windows the registry can map these extensions to types browsers reject.
 mimetypes.add_type("text/css", ".css")
@@ -338,7 +338,9 @@ def _builtins_placed():
 
 
 @app.errorhandler(400)
+@app.errorhandler(403)
 @app.errorhandler(404)
+@app.errorhandler(409)
 def _error(err):
     return jsonify(error=getattr(err, "description", str(err))), err.code
 
@@ -353,6 +355,43 @@ def _too_large(err):
 def _broken(err):
     return jsonify(error="Something went wrong inside the app while it handled this. "
                          "Please try again; if it keeps happening, the reason is in app.log."), 500
+
+
+_LOCAL_NAMES = ("127.0.0.1", "localhost", "[::1]")
+
+
+def _local_only():
+    """Whether the app listens on this computer only (as it does unless HW_HOST says otherwise)."""
+    return os.environ.get("HW_HOST", "127.0.0.1") in ("127.0.0.1", "localhost", "::1")
+
+
+@app.before_request
+def _own_page_only():
+    """Only the app's own page may use the app.  It listens on this computer
+    only, but a web page from any site can still send requests to it, and,
+    with its own name pointed at this computer (DNS rebinding), read the
+    answers too.  So:
+    - the address asked for must be this computer's own name;
+    - a request that changes something must not come from another site's
+      page, as browsers say in Origin and Sec-Fetch-Site;
+    - a request that can spend money or touches the API key must carry a
+      header that only the app's own page sends: a page of another site
+      cannot add it without the app agreeing, which it never does."""
+    if _local_only():
+        host = (request.host or "").lower()
+        name = host[:host.rindex(":")] if host.rfind(":") > host.rfind("]") else host
+        if name not in _LOCAL_NAMES:
+            abort(403, "This app answers only its own page, at http://127.0.0.1.")
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    origin = request.headers.get("Origin")
+    if origin is not None and origin.lower() != f"{request.scheme}://{request.host}".lower():
+        abort(403, "A page of another site may not use this app.")
+    if request.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+        abort(403, "A page of another site may not use this app.")
+    if request.path.startswith("/api/solve") and not request.headers.get("X-Handwriting-App"):
+        abort(403, "Only the app's own page can do this.")
+    return None
 
 
 @app.get("/")
@@ -807,13 +846,17 @@ def convert():
 
 # ---------------------------------------------------------------- solving questions
 _latex = tex.Latex(TEX)
-_solves = OrderedDict()                         # run id -> state, as the page sees it
+_solves = OrderedDict()                         # run id -> state, oldest first; each also kept on disk
 _solves_lock = threading.Lock()
 _solving = threading.Lock()                     # one run with Claude at a time
 MAX_SOLVES = 10
 SOLVE_FILES = {"handwritten": ("answers-handwritten.pdf", "application/pdf"),
                "typeset": ("answers-typeset.pdf", "application/pdf"),
                "tex": ("answers.tex", "text/plain; charset=utf-8")}
+RUN_FILE = "run.json"
+# What the page is told about a run, and what is kept of it on disk.
+RUN_KEYS = ("id", "created", "title", "state", "step", "detail", "error", "warning", "dollars", "report",
+            "body", "files", "options", "retyped")
 
 
 def _claude_key():
@@ -847,30 +890,58 @@ def _claude_client(key=None):
     return anthropic.Anthropic(api_key=key, max_retries=3) if key else anthropic.Anthropic(max_retries=3)
 
 
+def _error_kind(exc):
+    """The type Anthropic gave an error ("overloaded_error"...), or None.  An
+    error that arrives in the middle of a reply has only this to go by: its
+    HTTP status is the 200 the reply began with."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("error")
+        if isinstance(inner, dict) and isinstance(inner.get("type"), str):
+            return inner["type"]
+    return None
+
+
+def _broken_connection(exc):
+    """Whether ``exc`` is the HTTP library's own error for a connection that broke
+    off while a reply streamed in (the library for Claude passes it on as it is)."""
+    for name in ("httpx2", "httpx"):
+        error = getattr(sys.modules.get(name), "TransportError", None)
+        if isinstance(error, type) and isinstance(exc, error):
+            return True
+    return False
+
+
 def _claude_error(exc):
     """What to tell the user about an error from Anthropic, or None if it is not one."""
     try:
         import anthropic
     except ImportError:
         return None
-    if isinstance(exc, anthropic.AuthenticationError):
+    kind = _error_kind(exc)
+    busy = "Anthropic's service is busy or not answering right now. Try again in a few minutes."
+    if isinstance(exc, anthropic.AuthenticationError) or kind == "authentication_error":
         return "Anthropic refused the API key. Check it under “Claude access”."
-    if isinstance(exc, anthropic.PermissionDeniedError):
+    if isinstance(exc, anthropic.PermissionDeniedError) or kind == "permission_error":
         return "This API key may not be used for this. Check its workspace and limits in the Anthropic Console."
-    if isinstance(exc, anthropic.RateLimitError):
+    if isinstance(exc, anthropic.RateLimitError) or kind == "rate_limit_error":
         return "Anthropic's limit on requests was reached. Wait a minute and try again."
     if isinstance(exc, anthropic.APIStatusError):
         message = getattr(exc, "message", "") or str(exc)
-        if "credit balance" in message.lower():
+        if "credit balance" in message.lower() or kind == "billing_error":
             return ("Your Anthropic account has no credit left. Add some in the Anthropic Console "
                     "(Settings, Billing) and try again.")
-        if exc.status_code == 413:
+        if exc.status_code == 413 or kind == "request_too_large":
             return "The questions are too large to send at once. Send fewer pages at a time."
-        if exc.status_code >= 500:
-            return "Anthropic's service is busy or not answering right now. Try again in a few minutes."
+        if exc.status_code >= 500 or kind in ("overloaded_error", "api_error", "timeout_error"):
+            return busy
+        if exc.status_code == 200:
+            return f"Anthropic's reply broke off partway ({kind or 'no reason given'}). Try again."
         return f"Anthropic could not take this request ({exc.status_code}): {message}"
     if isinstance(exc, anthropic.APIConnectionError):
         return "Anthropic could not be reached. Check the internet connection and try again."
+    if _broken_connection(exc):
+        return "The connection to Anthropic broke off. Check the internet connection and try again."
     if isinstance(exc, TypeError) and "authentication" in str(exc).lower():
         return "Claude is not set up yet: add your API key under “Claude access”."
     return None
@@ -880,10 +951,12 @@ def _solver_state():
     library = importlib.util.find_spec("anthropic") is not None
     key = _claude_key()
     with _solves_lock:
-        running = [j["id"] for j in _solves.values() if j["state"] == "working"]
+        runs = [{k: r.get(k) for k in ("id", "created", "title", "state")} for r in reversed(_solves.values())]
+    running = [r["id"] for r in runs if r["state"] == "working"]
     return {"library": library, "access": _claude_access() if library else None,
             "key_end": key[-4:] if key else None, "latex": _latex.describe(),
-            "running": running[0] if running else None, "model": solver.MODEL}
+            "running": running[0] if running else None, "runs": runs,
+            "latest": runs[0]["id"] if runs else None, "model": solver.MODEL}
 
 
 @app.get("/api/solver")
@@ -911,7 +984,7 @@ def solver_key():
     tmp = CLAUDE_KEY + ".tmp"
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
         json.dump({"api_key": key}, f)
-    os.replace(tmp, CLAUDE_KEY)
+    _retry(lambda: os.replace(tmp, CLAUDE_KEY))
     return jsonify(_solver_state())
 
 
@@ -937,55 +1010,138 @@ def _solve_folder(run):
 
 
 def _solve_public(run):
-    keys = ("id", "state", "step", "detail", "error", "warning", "dollars", "report", "body", "files",
-            "latex_download", "options", "retyped")
-    return {k: run.get(k) for k in keys}
+    return {k: run.get(k) for k in RUN_KEYS}
 
 
-def _new_run(options):
-    run = {"id": uuid.uuid4().hex[:12], "state": "working", "step": "Starting", "detail": "",
-           "error": None, "warning": None, "dollars": 0.0, "report": None, "body": None, "defs": "",
-           "files": [], "options": options, "retyped": False, "stop": threading.Event()}
+def _save_run(run):
+    """Keep what the page shows of a run on disk, so that the answers are still
+    there after the window is reloaded or the app is started again."""
+    folder = _solve_folder(run)
+    tmp = os.path.join(folder, RUN_FILE + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_solve_public(run), f)
+        _retry(lambda: os.replace(tmp, os.path.join(folder, RUN_FILE)))
+    except (OSError, TypeError, ValueError):
+        app.logger.exception("could not keep run %s", run["id"])
+
+
+def _remove_file(path):
+    try:
+        _retry(lambda: os.remove(path))
+    except OSError:
+        pass
+
+
+def _evict():
+    """Take the oldest runs off the list (never one at work) until MAX_SOLVES
+    are left: their folders, to be removed.  Called with _solves_lock held."""
+    gone = []
+    while len(_solves) > MAX_SOLVES:
+        old = next((k for k, r in _solves.items() if r["state"] != "working"), None)
+        if old is None:
+            break
+        _solves.pop(old)
+        gone.append(os.path.join(SOLUTIONS, old))
+    return gone
+
+
+def _load_runs():
+    """At start: the runs kept on disk.  A run that was at work when the app
+    ended is shown as stopped; folders that hold no run are removed."""
+    try:
+        names = os.listdir(SOLUTIONS)
+    except OSError:
+        return
+    found = []
+    for name in names:
+        folder = os.path.join(SOLUTIONS, name)
+        if not re.fullmatch(r"[0-9a-f]{12}", name) or not os.path.isdir(folder):
+            continue
+        try:
+            with open(os.path.join(folder, RUN_FILE), encoding="utf-8") as f:
+                saved = json.load(f)
+            if not isinstance(saved, dict) or saved.get("id") != name:
+                raise ValueError("not this run")
+        except (OSError, ValueError):
+            shutil.rmtree(folder, ignore_errors=True)
+            continue
+        run = {k: saved.get(k) for k in RUN_KEYS}
+        run["files"] = [k for k in (run["files"] or []) if k in SOLVE_FILES
+                        and os.path.isfile(os.path.join(folder, SOLVE_FILES[k][0]))]
+        run["dollars"] = float(run["dollars"] or 0)
+        run["created"] = float(run["created"] or os.path.getmtime(folder))
+        run["options"] = run["options"] if isinstance(run["options"], dict) else None
+        if run["state"] == "working":
+            run.update(state="stopped", step="Stopped", detail="",
+                       error="The app was closed before this run finished.")
+        run["stop"] = threading.Event()
+        found.append(run)
+    found.sort(key=lambda r: r["created"])
+    with _solves_lock:
+        for run in found:
+            _solves[run["id"]] = run
+        gone = _evict()
+    for folder in gone:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _new_run(options, title):
+    run = {"id": uuid.uuid4().hex[:12], "created": time.time(), "title": title, "state": "working",
+           "step": "Starting", "detail": "", "error": None, "warning": None, "dollars": 0.0, "report": None,
+           "body": None, "files": [], "options": options, "retyped": False, "stop": threading.Event()}
+    os.makedirs(_solve_folder(run))             # first: a run that cannot be kept is never listed
+    _save_run(run)
     with _solves_lock:
         _solves[run["id"]] = run
-        while len(_solves) > MAX_SOLVES:
-            old = next(iter(_solves))
-            if _solves[old]["state"] == "working":
-                break
-            _solves.pop(old)
-            shutil.rmtree(os.path.join(SOLUTIONS, old), ignore_errors=True)
-    os.makedirs(_solve_folder(run), exist_ok=True)
+        gone = _evict()
+    for folder in gone:
+        shutil.rmtree(folder, ignore_errors=True)
     return run
 
 
 def _solve_options(form):
+    """The options of a run, from the form the page sent (or the same as JSON)."""
     try:
         size = min(48.0, max(12.0, float(form.get("size", 30))))
-    except ValueError:
+    except (TypeError, ValueError):
         abort(400, "Bad writing size.")
     options = _convert_options(form)
     options["page_size"] = options["page_size"] if options["page_size"] in render.SHEETS else "letter"
-    return {"size": size, "copy": form.get("copy") in ("1", "true", "on"),
-            "profile": form.get("profile", ""), "convert": options}
+    return {"size": size, "copy": str(form.get("copy")).lower() in ("1", "true", "on"),
+            "profile": str(form.get("profile") or ""), "convert": options}
+
+
+def _profile_with_writing(name):
+    prof = _profile(name)
+    if not prof.glyphs:
+        abort(400, "This profile has no handwriting yet. Add some in step 2, or choose another profile.")
+    return prof
 
 
 @app.post("/api/solve")
 def solve_start():
     options = _solve_options(request.form)
-    _profile(options["profile"])                                # exists
+    _profile_with_writing(options["profile"])
     files = [(f.filename or "questions", f.read()) for f in request.files.getlist("questions")]
     if sum(len(d) for _, d in files) > 30 * 2**20:
         abort(400, "The questions are too large: send at most 30 MB at a time.")
+    typed = request.form.get("text", "")
     try:
-        blocks = solver.question_blocks(files, request.form.get("text", ""))
+        blocks = solver.question_blocks(files, typed)
     except solver.SolveError as exc:
         abort(400, str(exc))
+    title = ", ".join(os.path.basename(name) for name, _ in files) or " ".join(typed.split())
     if not _solving.acquire(blocking=False):
         abort(409, "Claude is already working on questions. Wait for that run to finish, or stop it.")
+    run = None
     try:
-        run = _new_run(options)
+        run = _new_run(options, title[:80])
         threading.Thread(target=_solve_run, args=(run, blocks), daemon=True).start()
     except BaseException:
+        if run is not None:
+            run.update(state="failed", step="Stopped", error="The run could not be started.")
+            _save_run(run)
         _solving.release()
         raise
     return jsonify(_solve_public(run))
@@ -995,7 +1151,7 @@ def _find_run(run_id):
     with _solves_lock:
         run = _solves.get(run_id)
     if run is None:
-        abort(404, "That run is no longer here.")
+        abort(404, "That run is no longer kept: the app keeps the last ten.")
     return run
 
 
@@ -1007,30 +1163,45 @@ def solve_status(run_id):
 @app.post("/api/solve/<run_id>/stop")
 def solve_stop(run_id):
     run = _find_run(run_id)
-    run["stop"].set()
+    if run["state"] == "working" and not run["stop"].is_set():
+        run["stop"].set()
+        run.update(step="Stopping", detail="")
     return jsonify(_solve_public(run))
 
 
 @app.post("/api/solve/<run_id>/typeset")
 def solve_typeset(run_id):
-    """Typeset a body the user corrected, and write it by hand again (no Claude)."""
+    """Typeset a body the user corrected, and write it by hand again (no
+    Claude), with the options the page has now."""
     run = _find_run(run_id)
-    body = (request.get_json(silent=True) or {}).get("body")
+    given = request.get_json(silent=True) or {}
+    body = given.get("body")
     if not isinstance(body, str) or not body.strip():
         abort(400, "There is no LaTeX to typeset.")
     if len(body) > 400_000:
         abort(400, "That is too much LaTeX.")
+    options = _solve_options(given["options"]) if isinstance(given.get("options"), dict) else run["options"]
+    if not options:
+        abort(400, "Choose the options again and retry.")
+    _profile_with_writing(options["profile"])
     if not _solving.acquire(blocking=False):
         abort(409, "Claude is already working on questions. Wait for that run to finish.")
+    begun = False
     try:
         if run["state"] == "working":
             abort(409, "This run is still working.")
-        run.update(state="working", step="Typesetting", detail="", error=None, warning=None, retyped=True,
+        for kind in run["files"]:
+            _remove_file(os.path.join(_solve_folder(run), SOLVE_FILES[kind][0]))
+        run.update(state="working", step="Typesetting", detail="", error=None, warning=None, report=None,
+                   files=[], options=options, retyped=True, body=solver.clean_body(body),
                    stop=threading.Event())
-        run["body"], defs = solver.clean_body(body)
-        run["defs"] = defs or run["defs"]
+        begun = True
+        _save_run(run)
         threading.Thread(target=_solve_run, args=(run, None), daemon=True).start()
     except BaseException:
+        if begun:
+            run.update(state="failed", step="Stopped", error="Typesetting could not be started.")
+            _save_run(run)
         _solving.release()
         raise
     return jsonify(_solve_public(run))
@@ -1047,6 +1218,16 @@ def solve_file(run_id, kind):
                                download_name=name, max_age=0)
 
 
+def _prepare_latex():
+    """While Claude works: try out the LaTeX there is, or start downloading one."""
+    try:
+        engine, _ = _latex.engine()
+        if engine is None and not _latex.describe()["downloading"]:
+            _latex.fetch(wait=False)
+    except Exception:                                           # noqa: BLE001 - tried again when needed
+        app.logger.exception("getting LaTeX ready failed")
+
+
 def _solve_run(run, blocks):
     """A run, in its own thread: Claude's answers (unless ``blocks`` is None:
     the body is already there), typeset, then written by hand."""
@@ -1054,12 +1235,10 @@ def _solve_run(run, blocks):
     stopped = run["stop"].is_set
     client = None
     try:
-        engine, _ = _latex.engine()
-        if engine is None and not _latex.describe()["downloading"]:
-            _latex.fetch(wait=False)                            # while Claude works
         if blocks is not None:
             # Only a run with questions asks Claude, and may ask it again to correct the
             # LaTeX: answers the user corrected are typeset as they are, at no cost.
+            threading.Thread(target=_prepare_latex, daemon=True).start()
             try:
                 client = _claude_client()
             except ImportError:
@@ -1067,108 +1246,158 @@ def _solve_run(run, blocks):
             run.update(step="Claude is reading the questions", detail="")
 
             def progress(phase, written):
+                if stopped():
+                    return
                 if phase == "thinking" and not written:
                     run.update(step="Claude is working out the answers",
                                detail="This can take a few minutes for hard questions.")
                 elif phase == "writing":
                     run.update(step="Claude is writing the answers", detail=f"{written:,} characters so far")
-            body, defs, dollars = solver.solve(client, blocks, opts["copy"], opts["size"],
+            body, dollars, note = solver.solve(client, blocks, opts["copy"], opts["size"],
                                                opts["convert"]["page_size"], progress, stopped)
             run["dollars"] += dollars
-            run.update(body=body, defs=defs)
+            run.update(body=body, warning=note)
+            _save_run(run)
         _typeset_and_write(run, client)
         run.update(state="done", step="Done", detail="")
-    except solver.Stopped:
-        run.update(state="stopped", step="Stopped", detail="")
+    except (solver.Stopped, tex.Stopped) as exc:
+        run["dollars"] += getattr(exc, "dollars", 0.0)
+        run.update(state="stopped", step="Stopped", detail="", error=None)
     except (solver.SolveError, tex.TexError) as exc:
+        run["dollars"] += getattr(exc, "dollars", 0.0)
         run.update(state="failed", step="Stopped", detail="", error=str(exc))
     except Exception as exc:                                    # noqa: BLE001 - told to the user
+        run["dollars"] += getattr(exc, "dollars", 0.0) or 0.0
         message = _claude_error(exc)
         if message is None:
             app.logger.exception("solving failed")
             message = f"Something went wrong: {exc}"
         run.update(state="failed", step="Stopped", detail="", error=message)
     finally:
+        _save_run(run)
         _solving.release()
 
 
 def _write_solve_file(run, kind, data):
     name = SOLVE_FILES[kind][0]
-    mode = "w" if isinstance(data, str) else "wb"
-    with open(os.path.join(_solve_folder(run), name), mode, **({"encoding": "utf-8"} if mode == "w" else {})) as f:
-        f.write(data)
+    path = os.path.join(_solve_folder(run), name)
+    if isinstance(data, str):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(data)
+    else:
+        with open(path, "wb") as f:
+            f.write(data)
     if kind not in run["files"]:
         run["files"].append(kind)
 
 
 def _wait_for_latex(run):
-    engine, _ = _latex.engine()
-    while engine is None:
-        state = _latex.download or _latex.fetch(wait=False)
-        if state["state"] == "failed":
-            raise tex.TexError(state.get("error") or "LaTeX could not be downloaded.")
-        if state["state"] == "running":
-            mb = lambda n: n / 2**20                            # noqa: E731
+    """The LaTeX to typeset with: the one on the computer, or one downloaded now."""
+    stopped = run["stop"].is_set
+    run.update(step="Getting LaTeX ready", detail="")
+    fetched = False
+    while True:
+        engine, _ = _latex.engine(stopped)
+        if engine is not None:
+            return engine
+        state = _latex.download
+        if state is None or state["state"] != "running":
+            if fetched:
+                if state is not None and state["state"] == "failed":
+                    raise tex.TexError(state.get("error") or "LaTeX could not be downloaded.")
+                raise tex.TexError("LaTeX was downloaded but does not run on this computer.")
+            state = _latex.fetch(wait=False)        # the first try, or a new one after one that failed
+        fetched = True
+        while state["state"] == "running":
             if state.get("step") == "unpack":
                 run.update(step="Setting up LaTeX (only the first time)",
                            detail=f"Unpacking: {state['done']:,} of {state['total']:,} files")
             else:
                 run.update(step="Downloading LaTeX (only the first time)",
-                           detail=f"{mb(state['done']):.0f} of {mb(state['total']):.0f} MB")
-            if run["stop"].is_set():
+                           detail=f"{state['done'] / 2**20:.0f} of {state['total'] / 2**20:.0f} MB")
+            if stopped():
                 raise solver.Stopped()
             time.sleep(0.5)
-        elif state["state"] == "done":
-            engine, _ = _latex.engine()
-            if engine is None:
-                raise tex.TexError("LaTeX was downloaded but does not run on this computer.")
-        else:
-            _latex.download = None
-    return engine
 
 
 def _typeset_and_write(run, client):
     opts = run["options"]
+    stopped = run["stop"].is_set
     size, sheet = opts["size"], opts["convert"]["page_size"]
     geometry, _ = solver.layout(size, sheet)
     too_wide = 0.8 * geometry["m"] * 72                         # points past the text that run off the sheet
     engine = _wait_for_latex(run)
-    folder = _solve_folder(run)
-    pdf = errors = None
+    pdf = errors = wide = None
+    notes = [run["warning"]] if run.get("warning") else []
     for attempt in range(4):
-        source, first = solver.document(run["body"], run["defs"], size, sheet)
+        if stopped():
+            raise solver.Stopped()
+        source, first = solver.document(run["body"], size, sheet)
         _write_solve_file(run, "tex", source)
         run.update(step="Typesetting the answers", detail="")
-        pdf, log = tex.run_latex(engine, source, folder)
+        pdf, log = tex.run_latex(engine, source, stopped=stopped)
         errors, wide = tex.problems(log, first)
         wide = [(n, pt) for n, pt in wide if pt > too_wide]
         if (not errors and not wide) or client is None or attempt == 3:
             break
+        if stopped():
+            raise solver.Stopped()
         what = f"LaTeX stopped at line {errors[0][0]}" if errors and errors[0][0] else \
             "LaTeX reported a problem" if errors else "Some lines are too wide for the page"
         run.update(step=f"{what}: Claude is correcting it", detail=f"Correction {attempt + 1} of 3")
-        body, defs, dollars = solver.fix(client, run["body"], errors, wide, size, sheet,
-                                         lambda *_: None, run["stop"].is_set)
+        try:
+            body, dollars = solver.fix(client, run["body"], errors, wide, size, sheet,
+                                       lambda *_: None, stopped)
+        except solver.SolveError as exc:
+            if pdf is None:
+                raise
+            run["dollars"] += exc.dollars               # the answers as they are, with the problem told
+            notes.append(f"Claude could not correct the LaTeX ({exc}).")
+            break
         run["dollars"] += dollars
         run["body"] = body
-        run["defs"] = "\n".join(dict.fromkeys(filter(None, (run["defs"] + "\n" + defs).splitlines())))
+        _save_run(run)
     if pdf is None:
         where = f" (line {errors[0][0]} of the LaTeX)" if errors and errors[0][0] else ""
         reason = errors[0][1] if errors else "it stopped without saying why"
         raise solver.SolveError(f"LaTeX could not typeset the answers{where}: {reason}. "
                                 "You can correct the LaTeX below and typeset it again.")
     if errors:
-        run["warning"] = ("LaTeX reported problems, so parts of the answers may be missing or wrong: "
-                          + errors[0][1] + ". Check the typeset PDF.")
+        notes.append("LaTeX reported problems, so parts of the answers may be missing or wrong: "
+                     + errors[0][1] + ". Check the typeset PDF.")
+    if wide:
+        many = len(wide) > 1
+        at = f" (the first is line {wide[0][0]} of the LaTeX)" if wide[0][0] else ""
+        notes.append(f"{len(wide)} line{'s' if many else ''} {'are' if many else 'is'} too wide for the page{at}, "
+                     "so the end may run off the sheet. Split it in the LaTeX below and typeset it again.")
+    run["warning"] = " ".join(notes) or None
     _write_solve_file(run, "typeset", pdf)
     run.update(step="Writing the answers by hand", detail="")
-    prof = _profile(opts["profile"])
+    prof = Profile(PROFILES, opts["profile"])
+    if not prof.exists() or not prof.glyphs:
+        raise solver.SolveError("The handwriting profile was deleted or emptied while the answers were "
+                                "being made. Choose another and typeset the LaTeX again.")
 
     def progress(done, total):
+        if stopped():
+            raise solver.Stopped()
         run.update(detail=f"Page {done} of {total}")
     out, report = render.convert_pdf(pdf, prof, progress=progress, **opts["convert"])
     _write_solve_file(run, "handwritten", out)
     run["report"] = report
+
+
+def _busy():
+    """Whether something is under way that ending the app would lose: a run,
+    or the LaTeX download."""
+    with _solves_lock:
+        if any(r["state"] == "working" for r in _solves.values()):
+            return True
+    download = _latex.download
+    return bool(download and download["state"] == "running")
+
+
+_load_runs()
 
 
 def _listening(host, port):
@@ -1350,17 +1579,27 @@ def _stop_when_closed(grace=8, lost=120, never_opened=300):
     browsers cut every connection when the PC goes to sleep and reconnect once
     it is awake again.  The page then gets ``lost`` seconds to come back.
     ``never_opened`` ends a copy whose window failed to appear, so it does not
-    linger unseen.
+    linger unseen.  While questions are being answered the program does not
+    end: it ends once they are finished.
 
     Seconds are counted one per turn of the loop instead of being read from a
     clock, so that time the PC spends asleep does not count."""
-    idle = 0
+    idle, told = 0, False
     while True:
         time.sleep(1)
         with _pages_lock:
             opened, ever = _pages["open"], _pages["ever"]
             closed, goodbye = _pages["last_closed"], _pages["goodbye"]
         if opened:
+            idle = 0
+            continue
+        if _busy():
+            # Claude's answers (or the LaTeX download) would be lost: they are kept,
+            # and shown the next time the app is opened.
+            if not told:
+                print("The window was closed while answers were being made; "
+                      "the app stops once they are finished.", flush=True)
+                told = True
             idle = 0
             continue
         idle += 1

@@ -339,9 +339,10 @@ def _group(glyphs):
 def render_page(doc, index, profile, zoom, rng, mess, paper, frame=None):
     """Return (RGB page image, ink coverage, stats dict) for one page.
 
-    ``frame`` is (height, width, top, left) in pixels: the page is then laid
-    on a sheet of that size, at that place, with the paper drawn across the
-    whole sheet."""
+    ``frame`` is (height, width, top, left, sheet zoom) in pixels: the page is
+    then laid on a sheet of that size, at that place, with the paper drawn
+    across the whole sheet at the sheet's own scale (ruled lines as far apart
+    as on real paper, however much the page was enlarged)."""
     page = doc[index]
     full = _pixmap(page, zoom)
     background = _pixmap(_textless_copy(doc, index)[0], zoom)
@@ -634,8 +635,8 @@ def render_page(doc, index, profile, zoom, rng, mess, paper, frame=None):
         out = np.minimum(_paper((H, W), paper, zoom), background)
         out[light] = full[light]
         return out, canvas.ink, counts
-    FH, FW, top, left = frame
-    out = _paper((FH, FW), paper, zoom)
+    FH, FW, top, left, sheet_zoom = frame
+    out = _paper((FH, FW), paper, sheet_zoom)
     ink = np.zeros((FH, FW), np.uint8)
     h, w = min(H, FH - top), min(W, FW - left)
     area = out[top:top + h, left:left + w]
@@ -660,18 +661,21 @@ def _apply_ink(image, ink, colour, rng_np):
 
 SHEETS = {"letter": (612.0, 792.0), "a4": (595.28, 841.89)}
 PAGE_SIZES = ("auto", "letter", "a4", "same")
-LEAST_ENLARGEMENT = 1.2           # "auto" enlarges a page only if it gets at least this much bigger
+LEAST_ENLARGEMENT = 1.19          # "auto" enlarges a page only if it gets at least this much bigger (1.2,
+                                  # less rounding: the smallest step the size helper on the page offers)
+SHAPE_TOLERANCE = 0.02            # ...and only a page of a sheet's shape: not slides or half-letter pages
 
 
 def _sheet(width, height, page_size):
     """Where a page of this size goes: (sheet width, sheet height, scale).
 
     "same" keeps every page as it is, "letter" and "a4" fit every page to
-    that sheet, and "auto" enlarges pages much smaller than a sheet, which
-    is how LaTeX is made to write large: on a small page."""
+    that sheet, and "auto" enlarges pages much smaller than a sheet and of
+    its shape, which is how LaTeX is made to write large: on a small page."""
     if page_size not in SHEETS and page_size != "auto":
         return width, height, 1.0
     landscape = width > height
+
     def fit(name):
         sw, sh = SHEETS[name]
         if landscape:
@@ -681,8 +685,12 @@ def _sheet(width, height, page_size):
         return fit(page_size)
     # the sheet whose shape is nearer the page's
     ratio = max(width, height) / max(min(width, height), 1e-6)
-    sw, sh, k = fit("a4" if abs(ratio - 841.89 / 595.28) < abs(ratio - 792 / 612) else "letter")
-    return (sw, sh, k) if k >= LEAST_ENLARGEMENT else (width, height, 1.0)
+    name = min(SHEETS, key=lambda n: abs(ratio - max(SHEETS[n]) / min(SHEETS[n])))
+    shape = max(SHEETS[name]) / min(SHEETS[name])
+    sw, sh, k = fit(name)
+    if k >= LEAST_ENLARGEMENT and abs(ratio - shape) <= SHAPE_TOLERANCE * shape:
+        return sw, sh, k
+    return width, height, 1.0
 
 
 def body_size(doc, pages=6):
@@ -717,33 +725,40 @@ def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
     rng = random.Random(seed)
     rng_np = np.random.default_rng(seed)
     out = pymupdf.open()
-    report = {"pages": 0, "handwritten": 0, "kept": 0, "missing": {}, "enlarged": 0, "scale": 1.0}
+    report = {"pages": 0, "handwritten": 0, "kept": 0, "missing": {}, "enlarged": 0, "shrunk": 0,
+              "scale": 1.0, "other_scale": 0}
+    scales = {}                                     # scale -> pages written at it
     total = len(src) if max_pages is None else min(len(src), max_pages)
     for i in range(total):
         rect = src[i].rect
-        sw, sh, k = _sheet(rect.width, rect.height, page_size)
+        sw, sh, scale = _sheet(rect.width, rect.height, page_size)
         frame = None
         if (sw, sh) != (rect.width, rect.height):
             FH, FW = int(round(sh * zoom)), int(round(sw * zoom))
-            frame = (FH, FW, max(0, int(round((FH - rect.height * k * zoom) / 2))),
-                     max(0, int(round((FW - rect.width * k * zoom) / 2))))
-        image, ink_layer, counts = render_page(src, i, profile, zoom * k, rng, messiness, paper, frame)
+            frame = (FH, FW, max(0, int(round((FH - rect.height * scale * zoom) / 2))),
+                     max(0, int(round((FW - rect.width * scale * zoom) / 2))), zoom)
+        image, ink_layer, counts = render_page(src, i, profile, zoom * scale, rng, messiness, paper, frame)
         image = _apply_ink(image, ink_layer, colour, rng_np)
         buf = io.BytesIO()
         Image.fromarray(image).save(buf, "JPEG", quality=88, optimize=True)
         page = out.new_page(width=sw, height=sh)
         page.insert_image(page.rect, stream=buf.getvalue())
-        if k > 1.01:
-            report["enlarged"] += 1
-            report["scale"] = max(report["scale"], round(k, 3))
+        report["enlarged"] += scale > 1.01
+        report["shrunk"] += scale < 0.99
+        scale = round(scale, 2) if abs(scale - 1) > 0.01 else 1.0
+        scales[scale] = scales.get(scale, 0) + 1
         report["pages"] += 1
         report["handwritten"] += counts["handwritten"]
         report["kept"] += counts["kept"]
-        for k, v in counts["missing"].items():
-            report["missing"][k] = report["missing"].get(k, 0) + v
+        for char, n in counts["missing"].items():
+            report["missing"][char] = report["missing"].get(char, 0) + n
         if progress:
             progress(i + 1, total)
     report["missing"] = dict(sorted(report["missing"].items(), key=lambda kv: -kv[1]))
+    if scales:
+        # The size most pages are written at; pages of another size are counted.
+        report["scale"] = max(scales, key=lambda s: (scales[s], s))
+        report["other_scale"] = report["pages"] - scales[report["scale"]]
     size = body_size(src)
     if size:
         report["text_size"] = size                                     # as typeset
