@@ -5,6 +5,7 @@ Run:  python app.py          then open http://127.0.0.1:5000
       python app.py --app    opens it in a window of its own and stops
                              when that window is closed (desktop shortcut)
 """
+import contextlib
 import functools
 import json
 import logging
@@ -31,7 +32,7 @@ from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from hwlib import __version__, extract, freeform, learn, loader, pages, render, suggest
 from hwlib.charset import PALETTE, TEMPLATE_CHARS
 from hwlib.imageops import ExtractError
-from hwlib.profile import NAME_RE, Profile, export_profile, import_profile, list_profiles, read_grey
+from hwlib.profile import NAME_RE, Profile, _retry, export_profile, import_profile, list_profiles, read_grey
 from hwlib.template import build_template_pdf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -127,15 +128,55 @@ def _note_brought(name):
         pass
 
 
-def _copy_builtin(name, src):
-    """Put the built-in profile ``name`` in the data folder (it is not there)."""
-    dst = os.path.join(PROFILES, name)
-    tmp = dst + ".copying"
-    shutil.rmtree(tmp, ignore_errors=True)
+def _find_copy(name):
+    """The name of the profile in the data folder that is the copy of the
+    built-in profile ``name``, or None.  A copy made by this version says so
+    in its "builtin" entry; one from 1.3.0 has the same name and shares at
+    least 90% of the samples of the first release.  A profile of the user's
+    own that only has the same name is not a copy."""
+    for prof in list_profiles(PROFILES):
+        if (prof.builtin or {}).get("name") == name:
+            return prof.name
+    prof = Profile(PROFILES, name)
+    if not prof.exists():
+        return None
+    if prof.builtin:
+        return name if prof.builtin.get("name", name) == name else None
+    first = {g["id"] for g in Profile(BUILTIN, name).glyphs if g.get("since", 1) == 1}
+    have = {g["id"] for g in prof.glyphs}
+    return name if first and len(first & have) >= 0.9 * len(first) else None
+
+
+def _free_name(name):
+    """``name``, or ``name-2``, ``name-3``...: the first not taken in the data folder."""
+    n, candidate = 1, name
+    while Profile(PROFILES, candidate).exists():
+        n += 1
+        candidate = f"{name[:36]}-{n}"
+    return candidate
+
+
+def _copy_builtin(name, src, target):
+    """Put the built-in profile ``name`` in the data folder as ``target``.
+    It is copied to a folder of this start's own and checked before it takes
+    its place, so that a copy cut short never looks like a profile."""
+    dst = os.path.join(PROFILES, target)
+    tmp = os.path.join(PROFILES, f".{target}.copying-{os.getpid()}-{uuid.uuid4().hex[:6]}")
     try:
         shutil.copytree(src, tmp)
-        os.replace(tmp, dst)
-    except OSError:
+        meta_path = os.path.join(tmp, "glyphs.json")
+        with open(meta_path, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        wanted = {g["id"] + ".png" for g in meta["glyphs"]}
+        if not wanted <= set(os.listdir(os.path.join(tmp, "glyphs"))):
+            raise OSError("the copy is missing pictures")
+        meta["builtin"] = dict(meta.get("builtin") or {}, name=name)
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False)
+        if os.path.isdir(dst) and not os.path.exists(os.path.join(dst, "glyphs.json")):
+            shutil.rmtree(dst, ignore_errors=True)          # what is left of a profile, not a profile
+        _retry(lambda: os.replace(tmp, dst), tries=100, delay=0.1)   # a scanner may hold a new file a moment
+    except (OSError, ValueError, KeyError):
         shutil.rmtree(tmp, ignore_errors=True)
         app.logger.exception("copying the built-in profile %s failed", name)
         return False
@@ -143,24 +184,18 @@ def _copy_builtin(name, src):
     return True
 
 
-def _update_builtin(name, src):
-    """A copy of a built-in profile from an earlier version of the app gets
-    what this version adds: the new samples and the fingerprints of the pages.
-    Samples the user removed stay removed; a profile of their own that only
-    shares the name is left alone."""
+def _update_builtin(target, name):
+    """The copy ``target`` of the built-in profile ``name``, made by an earlier
+    version of the app, gets what this version adds: the new samples and the
+    fingerprints of the pages.  Samples the user removed stay removed."""
     new = Profile(BUILTIN, name)
     release = (new.builtin or {}).get("release", 1)
-    prof = Profile(PROFILES, name)
+    prof = Profile(PROFILES, target)
+    mine = (prof.builtin or {}).get("release", 1)
+    known = pages.read(prof.pages_path)                     # fingerprints of an older kind are left out
+    if mine >= release and prof.builtin and (known or not os.path.exists(new.pages_path)):
+        return                                              # up to date
     have = {g["id"] for g in prof.glyphs}
-    mine = (prof.builtin or {}).get("release")
-    if mine is None:
-        first = {g["id"] for g in new.glyphs if g.get("since", 1) == 1}
-        if not first or len(first & have) < 0.9 * len(first):
-            return                                      # not a copy of this profile
-        mine = 1
-    if mine >= release and prof.builtin and (os.path.exists(prof.pages_path)
-                                             or not os.path.exists(new.pages_path)):
-        return                                          # up to date
     added = 0
     for g in new.glyphs:
         if g.get("since", 1) > mine and g["id"] not in have:
@@ -171,29 +206,62 @@ def _update_builtin(name, src):
                 continue
             prof.glyphs.append(dict(g))
             added += 1
-    known = pages.read(prof.pages_path)
     seen = {e["w"] for e in known}
     known += [e for e in pages.read(new.pages_path) if e["w"] not in seen]
     if known:
         pages.write(prof.pages_path, known)
-    prof.builtin = dict(new.builtin or {}, release=max(release, mine))
+    prof.builtin = dict(new.builtin or {}, release=max(release, mine), name=name)
     prof.__dict__.pop("_by_char", None)
     prof.save()
     app.logger.info("built-in profile %s: %d samples added", name, added)
 
 
+@contextlib.contextmanager
+def _placing_lock(wait=30, stale=120):
+    """One start of the app at a time sets up the built-in profiles (two can
+    run for a moment, when the icon is clicked twice)."""
+    os.makedirs(DATA, exist_ok=True)
+    path = os.path.join(DATA, "placing.lock")
+    end = time.monotonic() + wait
+    while True:
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(path) > stale:
+                    os.remove(path)                         # left by a start that was killed
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() > end:
+                raise TimeoutError("another start of the app is setting up the profiles")
+            time.sleep(0.2)
+    try:
+        yield
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def _place_builtins():
     """Make sure the profiles that came with the app are in the data folder."""
-    with _profile_lock:
+    made = _builtins()
+    if not made:
+        return
+    with _profile_lock, _placing_lock():
         brought = _brought()
-        for name, src in _builtins().items():
+        os.makedirs(PROFILES, exist_ok=True)
+        for name, src in made.items():
             try:
-                if Profile(PROFILES, name).exists():
-                    _update_builtin(name, src)
+                copy = _find_copy(name)
+                if copy:
+                    _update_builtin(copy, name)
                     _note_brought(name)
-                elif name not in brought:
-                    os.makedirs(PROFILES, exist_ok=True)
-                    _copy_builtin(name, src)
+                elif name not in brought:                   # deleted by the user: not put back unasked
+                    _copy_builtin(name, src, _free_name(name))
             except Exception:
                 app.logger.exception("setting up the built-in profile %s failed", name)
 
@@ -203,7 +271,11 @@ _placed = threading.Event()
 
 def _builtins_placed():
     if not _placed.is_set():
-        _place_builtins()
+        try:
+            _place_builtins()
+        except Exception:
+            app.logger.exception("setting up the built-in profiles failed")
+            return                                          # tried again at the next request
         _placed.set()
 
 
@@ -321,7 +393,8 @@ def builtins():
     out = []
     for name in _builtins():
         prof = Profile(BUILTIN, name)
-        out.append({"name": name, "present": Profile(PROFILES, name).exists(),
+        copy = _find_copy(name)
+        out.append({"name": name, "present": copy is not None, "profile": copy,
                     "pages": (prof.builtin or {}).get("pages")})
     return jsonify(out)
 
@@ -332,13 +405,15 @@ def restore_builtin(name):
     src = _builtins().get(name)
     if src is None:
         abort(404, "No such profile came with the app.")
-    with _profile_lock:
-        if Profile(PROFILES, name).exists():
-            abort(400, f"A profile called \"{name}\" exists already.")
+    with _profile_lock, _placing_lock():
+        copy = _find_copy(name)
+        if copy:
+            abort(400, f"This handwriting is there already, as the profile \"{copy}\".")
         os.makedirs(PROFILES, exist_ok=True)
-        if not _copy_builtin(name, src):
+        target = _free_name(name)
+        if not _copy_builtin(name, src, target):
             abort(500, "The profile could not be copied.")
-    return jsonify(_summary(_profile(name)))
+    return jsonify(_summary(_profile(target)))
 
 
 @app.post("/api/profiles")
@@ -461,11 +536,11 @@ def _page_files(first):
     found = {}
     for name in names:
         path = os.path.join(PROFILES, name, "pages.json")
-        if NAME_RE.match(name) and os.path.isfile(path):
+        if NAME_RE.match(name) and os.path.isfile(path) and Profile(PROFILES, name).exists():
             found[name] = path
     for name, src in _builtins().items():
         path = os.path.join(src, "pages.json")
-        if name not in found and not Profile(PROFILES, name).exists() and os.path.isfile(path):
+        if name not in found and os.path.isfile(path) and _find_copy(name) is None:
             found[name] = path
     return found
 
@@ -481,17 +556,17 @@ def _read_page(name, img, typeset, label, ordinary=False, wanted=()):
     what it called a printed page has handwriting on it (the image is then that
     page without its text).  Only those pages are dealt with; the others were
     dealt with when the file was first uploaded."""
-    if not typeset:
+    what = extract.read_page(img)
+    if not typeset and what[0] != "template":       # a template page is never one of those pages
         files = _page_files(name)
         found = _known_pages.owner(img, files)
         if found:
             owner, n = found
             result = {"kind": "known", "file": label, "profile": owner, "page": n,
                       "of": _known_pages.count(files[owner])}
-            if os.path.dirname(files[owner]) != os.path.join(PROFILES, owner):
+            if not files[owner].startswith(os.path.join(PROFILES, "")):
                 result["gone"] = True               # came with the app, and the user deleted it
             return result
-    what = extract.read_page(img)
     if ordinary:
         if what[0] == "template" or (what[0] == "other" and not typeset):
             return None
@@ -892,7 +967,6 @@ def _console_no_quick_edit():
 def main():
     _console_no_quick_edit()
     os.makedirs(PROFILES, exist_ok=True)
-    _builtins_placed()
     host = os.environ.get("HW_HOST", "127.0.0.1")
     first = int(os.environ.get("HW_PORT", "5000"))
     local = "127.0.0.1" if host in ("0.0.0.0", "") else host

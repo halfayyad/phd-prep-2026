@@ -169,7 +169,7 @@ $("profile-import-file").onchange = (e) => busy($("profile-import"), "Loading…
   } catch (err) { status($("profile-status"), err.message, true); }
 });
 $("profile-delete").onclick = async () => {
-  const made = builtins.some((b) => b.name === current);
+  const made = builtins.some((b) => b.profile === current);
   if (!confirm(`Delete the profile "${current}" and all its handwriting samples?` +
                (made ? " (It came with the app: a button to bring it back appears after.)" : "") +
                (queue.length ? " The pages waiting to be labelled are set aside too." : ""))) return;

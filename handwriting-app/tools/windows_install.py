@@ -219,8 +219,8 @@ def copy_program(root):
     skip = shutil.ignore_patterns("__pycache__", "*.pyc")
     for item in PROGRAM:
         src, dst = os.path.join(SOURCE, item), os.path.join(root, item)
-        if not os.path.exists(src):
-            continue
+        if item == "builtin" and not os.path.exists(src):
+            continue                                    # no handwriting comes with this copy
         if os.path.isdir(src):
             shutil.rmtree(dst, ignore_errors=True)        # no stale files from an older version
             shutil.copytree(src, dst, ignore=skip, dirs_exist_ok=True)

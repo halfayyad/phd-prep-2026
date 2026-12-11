@@ -209,8 +209,10 @@ def export_profile(profile):
                 kept.append(g)
             except (OSError, ValueError, KeyError):
                 pass                                   # a glyph without its picture is of no use
-        z.writestr("glyphs.json", json.dumps({"format": 1, "name": profile.name, "glyphs": kept},
-                                             ensure_ascii=False))
+        meta = {"format": 1, "name": profile.name, "glyphs": kept}
+        if profile.builtin:
+            meta["builtin"] = profile.builtin           # made for the user and shipped with the app
+        z.writestr("glyphs.json", json.dumps(meta, ensure_ascii=False))
         known = pages.read(profile.pages_path)
         if known:
             z.writestr("pages.json", json.dumps({"format": 1, "pages": known}))
@@ -235,11 +237,29 @@ def _clean_glyph(g):
         out[key] = float(v)
     if out["asc"] + out["desc"] <= 0.005:
         return None
+    since = g.get("since")                              # release of a built-in profile it came with
+    if isinstance(since, int) and not isinstance(since, bool) and 0 < since < 1000:
+        out["since"] = since
     for key in ("ppt", "hpx"):                          # template glyphs: see learn.py
         v = g.get(key)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 < v < 1e5:
             out[key] = float(v)
     return out
+
+
+def _clean_builtin(b):
+    """The "builtin" entry of a profile file (see app.py), reduced to what is
+    used; None when there is none or it is not usable."""
+    if not isinstance(b, dict):
+        return None
+    out = {}
+    for key in ("release", "pages"):
+        v = b.get(key)
+        if isinstance(v, int) and not isinstance(v, bool) and 0 < v < 100000:
+            out[key] = v
+    if isinstance(b.get("name"), str) and NAME_RE.match(b["name"]):
+        out["name"] = b["name"]
+    return out if "name" in out else None
 
 
 def import_profile(root, data, name):
@@ -261,11 +281,13 @@ def import_profile(root, data, name):
     try:
         if z.getinfo(meta).file_size > 40 * 1024 * 1024:
             raise ValueError
-        listed = json.loads(z.read(meta).decode("utf-8"))["glyphs"]
+        whole = json.loads(z.read(meta).decode("utf-8"))
+        listed = whole["glyphs"]
         if not isinstance(listed, list) or len(listed) > MAX_IMPORT_GLYPHS:
             raise ValueError
     except Exception:
         raise ValueError(_NOT_A_PROFILE) from None
+    prof.builtin = _clean_builtin(whole.get("builtin"))
     made = False
     try:
         seen = set()
