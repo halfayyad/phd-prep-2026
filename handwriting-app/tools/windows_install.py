@@ -370,6 +370,8 @@ def bring_profiles(root):
             pass
         say("Brought over your handwriting profile" + ("s" if len(brought) > 1 else "") +
             ": " + ", ".join(brought))
+    elif subfolders(os.path.join(SOURCE, "builtin")):
+        say("Your handwriting comes with the app: it opens on it, ready to use.")
     elif not earlier and not (os.path.isdir(target) and os.listdir(target)):
         say("No handwriting profiles from an earlier copy were found near this folder.")
         say("(If you made some with run_windows, README.md says how to copy them over.)")
