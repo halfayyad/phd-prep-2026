@@ -632,38 +632,53 @@ $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
       text = "No text was found in this PDF, so nothing was changed. " +
              "Scanned documents and PDFs whose text is stored as pictures cannot be converted.";
     }
-    status(out, text, !report.handwritten || off.length > 0);
+    status(out, text, !report.handwritten || off.length > 0 || (report.crowded || []).length > 0);
   } catch (err) { status(out, err.message, true); }
 });
 
-/** A sentence naming the pages where text runs past the edge of the paper (see
+/** Sentences naming the pages where text runs past the edge of the paper (see
  *  render.convert_pdf), and what to do: past a side, a line too wide; past the top
  *  or bottom, a heading or a figure too tall for the page; a header or the page number
- *  outside the page. The first 50 pages are named. */
+ *  outside the page. Then the pages where words are written over each other at the top
+ *  or bottom: a header or footer too long for the page. The first 50 pages are named. */
 function offPageReport(report) {
+  const named = (pages, more) => {
+    const all = pages.map(String).concat(more ? [`${more} more`] : []);
+    return all.length === 1 ? `page ${all[0]}` : `pages ${all.slice(0, -1).join(", ")} and ${all[all.length - 1]}`;
+  };
+  let text = "";
   const off = report.off_page || [];
-  if (!off.length) return "";
-  const named = off.map(String).concat(report.off_page_more ? [`${report.off_page_more} more`] : []);
-  const pages = named.length === 1 ? `page ${named[0]}`
-    : `pages ${named.slice(0, -1).join(", ")} and ${named[named.length - 1]}`;
-  const side = report.off_page_side ? report.off_page_side.length > 0 : true;    // reports before 1.6
-  const end = (report.off_page_end || []).length > 0, edge = (report.off_page_furniture || []).length > 0;
-  if (side && !end && !edge) {
-    return ` On ${pages}, part of a line runs past the side of the paper and is cut off: in your LaTeX, ` +
-           "break long equations over several lines, or choose a smaller writing size.";
+  if (off.length) {
+    const pages = named(off, report.off_page_more);
+    const side = report.off_page_side ? report.off_page_side.length > 0 : true;    // reports before 1.6
+    const end = (report.off_page_end || []).length > 0, edge = (report.off_page_furniture || []).length > 0;
+    const sideWhy = "break long equations (or long words, such as a web address) over several lines, " +
+                    "or choose a smaller writing size.";
+    const edgeWhy = "shorten it in your LaTeX, or choose a smaller writing size. If your LaTeX does not " +
+                    "have the lines under “Writing size”, add them: they keep the page number on the page.";
+    if (side && !end && !edge) {
+      text += ` On ${pages}, part of a line runs past the side of the paper and is cut off: in your LaTeX, ${sideWhy}`;
+    } else if (end && !side && !edge) {
+      text += ` On ${pages}, text runs past the top or bottom of the paper and is cut off: a heading ` +
+              "(a chapter's, say) or a figure is too tall for the page. Choose a smaller writing size.";
+    } else if (edge && !side && !end) {
+      text += ` On ${pages}, the header or the footer (with the page number) runs past the edge of the ` +
+              `paper and is cut off: ${edgeWhy}`;
+    } else {
+      text += ` On ${pages}, part of the text runs past the edge of the paper and is cut off.` +
+        (side ? ` In your LaTeX, ${sideWhy}` : "") +
+        (end ? " A heading or a figure may be too tall for the page." : "") +
+        (edge ? ` The header or the footer is outside the page: ${edgeWhy}` : "");
+    }
   }
-  if (end && !side && !edge) {
-    return ` On ${pages}, text runs past the top or bottom of the paper and is cut off: a heading ` +
-           "(a chapter's, say) or a figure is too tall for the page. Choose a smaller writing size.";
+  const crowded = report.crowded || [];
+  if (crowded.length) {
+    text += ` On ${named(crowded, report.crowded_more)}, words are written over each other, or a line runs ` +
+            "through them, at the top or bottom of the page: a header or a footer too long to fit across the " +
+            "page at this size, or more text than fits on the page (a chapter's first page, say). Shorten the " +
+            "header or footer in your LaTeX, or choose a smaller writing size.";
   }
-  if (edge && !side && !end) {
-    return ` On ${pages}, the page number or a header lies past the edge of the paper and is cut off: ` +
-           "use the lines under “Writing size” in your LaTeX, which keep them on the page.";
-  }
-  return ` On ${pages}, part of the text runs past the edge of the paper and is cut off.` +
-    (side ? " Break long equations over several lines in your LaTeX, or choose a smaller writing size." : "") +
-    (end ? " A heading or a figure may be too tall for the page." : "") +
-    (edge ? " The page number or a header is outside the page: the lines under “Writing size” keep them on it." : "");
+  return text;
 }
 
 /* ---------- writing size ---------- */
@@ -680,17 +695,19 @@ function sizeSnippet() {
   // The header and the page number go as far from the text as LaTeX puts them, or nearer
   // where the small page's margin is narrower, but a quarter of an inch at least from the edge
   // of the sheet (printers leave about 0.17in unprinted). They get room for a line of text (as
-  // fancyhdr needs), and where that does not fit in the margin they go inside it.
+  // fancyhdr needs), the page number some more below a display that ends a page (a fraction's
+  // denominator), and where that does not fit in the margin they go inside it.
   // hwlib/solve.py, page_furniture, does the same: keep the two in step.
   const marginPt = (margin * 72) / k;
   const room = 1.25 * base + 1;
+  const below = room + 0.6 * base;
   const edge = 18 / k;
   let headsep = Math.min(25, 0.4 * marginPt);
-  let footskip = Math.max(room, Math.min(30, 0.6 * marginPt));
+  let footskip = Math.max(below, Math.min(30, 0.6 * marginPt));
   let inside = "";
   if (marginPt - edge - room >= 0.4 * base) headsep = Math.min(headsep, marginPt - edge - room);
   else inside += ", includehead";
-  if (marginPt - edge - 0.3 * base >= room) footskip = Math.min(footskip, marginPt - edge - 0.3 * base);
+  if (marginPt - edge - 0.3 * base >= below) footskip = Math.min(footskip, marginPt - edge - 0.3 * base);
   else inside += ", includefoot";
   $("size-snippet").textContent =
     `% Written at ${target}pt: LaTeX lays the text out on a small page, and\n` +
@@ -968,7 +985,9 @@ function showRun(run) {
   } else if (run.state === "stopped") {
     let text = (run.error || "Stopped.") + (run.retyped ? "" : dollars(run));
     if (run.warning) text += " " + run.warning;
-    else if (run.body && !run.retyped) text += " The LaTeX Claude wrote is below: you can typeset it.";
+    // Unless what was said already tells where the LaTeX is:
+    if (run.body && !run.retyped && !/\bbelow\b/.test(run.warning || ""))
+      text += " The LaTeX Claude wrote is below: you can typeset it.";
     if (run.stale && files.length) text += " The PDFs below were made from the LaTeX before your last change.";
     status(out, text, Boolean(run.error));
     if (run.body && !files.includes("handwritten")) $("solve-edit").open = true;

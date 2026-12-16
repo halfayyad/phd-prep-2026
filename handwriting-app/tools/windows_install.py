@@ -641,40 +641,31 @@ def install():
         start_app(root)
 
 
-def tex_elsewhere(root):
-    """Where the app installed in ``root`` keeps the LaTeX it downloaded when its
-    own folder has spaces or letters outside ASCII in its path: a folder of this
-    Windows account's own in ProgramData, which its data folder names (see
-    hwlib/tex.py, private_base).  None if there is none."""
-    return tex.recorded_folder(os.path.join(root, "data", tex.RECORD))
+def tex_elsewhere():
+    """Where the app keeps the LaTeX it downloaded when its own folder has
+    spaces or letters outside ASCII in its path: a folder of this Windows
+    account's own in ProgramData, which a note in the account's AppData names
+    (see hwlib/tex.py, account_record), if it still holds the note's token.
+    None if there is none."""
+    record = tex.account_record()
+    return tex.recorded_folder(record) if record else None
 
 
-def elevated():
-    """Whether this runs with administrator rights (then any account's folders may be removed)."""
-    try:
-        import ctypes
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return True
-
-
-def remove_tex_elsewhere(folder, any_of_mine=False):
-    """Remove that folder.  With ``any_of_mine`` (the app's own folder, which
-    names it, is gone), every such folder in ProgramData that this account may
-    remove: without administrator rights, only its own."""
+def remove_tex_elsewhere(folder):
+    """Remove that folder, and the note that names it.  Only that folder is
+    removed, never one found by its name alone: no other account can change
+    what is in it (see hwlib/tex.py, _make_private_folder), so nothing in it
+    can lead elsewhere."""
     if folder and os.path.isdir(folder):
         shutil.rmtree(folder, ignore_errors=True)
-    base = tex.private_base()
-    if any_of_mine and base and not elevated():
-        for name in os.listdir(base):
-            path = os.path.join(base, name)
-            try:
-                info = os.lstat(path)
-            except OSError:
-                continue
-            if (name.startswith(tex.PRIVATE) and os.path.isdir(path)
-                    and not getattr(info, "st_file_attributes", 0) & 0x400):     # not a link elsewhere
-                shutil.rmtree(path, ignore_errors=True)
+        if os.path.exists(folder):
+            say(f"The LaTeX the app downloaded could not all be removed: delete the folder\n  {folder}\nyourself.")
+    record = tex.account_record()
+    if record and os.path.isfile(record):
+        try:
+            os.remove(record)
+        except OSError:
+            pass
 
 
 def uninstall():
@@ -682,7 +673,7 @@ def uninstall():
     before = registered_dir()
     if before and not os.environ.get("HW_INSTALL_DIR") and os.path.normcase(before) != os.path.normcase(root):
         # Only with Python from the Microsoft Store and an install under AppData (see install_dir).
-        other = tex_elsewhere(before)
+        other = tex_elsewhere()
         latex = f"\n(and the LaTeX it downloaded, in {other})" if other else ""
         fail(f"The app is installed in\n  {before}\n"
              "where this Python (the one from the Microsoft Store) cannot remove it.\n"
@@ -694,11 +685,14 @@ def uninstall():
     if not os.path.isdir(root):
         remove_shortcuts()
         unregister()
-        remove_tex_elsewhere(None, any_of_mine=True)  # the LaTeX it downloaded, if the folder was deleted by hand
+        latex = tex_elsewhere()                         # the LaTeX it downloaded, if the folder was deleted by hand
+        if latex:
+            close_running_app()                         # a copy started from the extracted folder may use it
+        remove_tex_elsewhere(latex)
         say("It is not installed.")
         return
     close_running_app()
-    latex = tex_elsewhere(root)
+    latex = tex_elsewhere()
     keep = False
     profiles = os.path.join(root, "data", "profiles")
     if os.path.isdir(profiles) and os.listdir(profiles) and "--delete-profiles" not in sys.argv:
@@ -717,7 +711,7 @@ def uninstall():
     if os.path.isdir(root):
         if keep:
             # Only the handwriting is kept: not the Claude API key, nor answers solved.
-            for item in ("claude.json", "solutions", tex.RECORD):
+            for item in ("claude.json", "solutions"):
                 path = os.path.join(root, "data", item)
                 if os.path.isdir(path):
                     shutil.rmtree(path, ignore_errors=True)

@@ -43,7 +43,7 @@ TRY_AGAIN = (" Install MiKTeX (miktex.org), which the app then uses, or press â€
              "once the security program allows it.")
 NOT_RUNNING = TINYTEX_FAILS.format("") + TRY_AGAIN
 PRIVATE = "HandwritingApp-"                  # + 16 random hex digits: a folder of this account's own in ProgramData
-RECORD = "tex-folder.json"                   # in the app's data folder: which folder that is, and its token
+RECORD = "HandwritingApp-tex.json"           # in this account's AppData: which folder that is, and its token
 TOKEN = "made-by.txt"                        # in that folder: the token, which only this account knows
 SAVE_FAILED = "The LaTeX download could not be saved on this computer"
 
@@ -86,10 +86,22 @@ def private_base():
     """ProgramData, on Windows, if its path suits TeX.  Every account may make
     folders there, and by default write in those that others made, so the app
     makes one under a name drawn at random, that only this account (and SYSTEM
-    and the administrators) may see or change (_make_private_folder), and keeps
-    its name, with a token written in it, in the app's data folder (RECORD)."""
+    and the administrators) may see or change (_make_private_folder), and notes
+    its name, with a token written in it, in this account's AppData (see
+    account_record)."""
     base = os.environ.get("ProgramData")
     return base if WINDOWS and base and _plain(base) else None
+
+
+def account_record():
+    """The file in which this account notes its folder in ProgramData (see
+    recorded_folder), or None.  It is in the account's own AppData, which other
+    accounts cannot change; and it is one for all the copies of the app the
+    account runs (the installed one, one started from the extracted ZIP), so
+    that LaTeX is downloaded once, and the uninstaller finds it even when the
+    app's own folder is gone."""
+    base = os.environ.get("LOCALAPPDATA")
+    return os.path.join(base, RECORD) if base else None
 
 
 def recorded_folder(record):
@@ -98,26 +110,74 @@ def recorded_folder(record):
     record holds.  None otherwise.  Another account cannot know the token, nor
     change what is in the folder; it could only make a folder of that name
     once this account's is gone, and then the token would not be in it."""
+    return _recorded(record)[0]
+
+
+def _recorded(record):
+    """(folder, token): see recorded_folder; (None, None) when there is none."""
     try:
         with open(record, encoding="utf-8") as f:
             info = json.load(f)
         name, token = info["folder"], info["token"]
     except (OSError, ValueError, KeyError, TypeError):
-        return None
+        return None, None
     base = private_base()
     if not (base and isinstance(name, str) and re.fullmatch(PRIVATE + "[0-9a-f]{16}", name)
             and isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token)):
-        return None
+        return None, None
     path = os.path.join(base, name)
+    return (path, token) if _holds(path, token) else (None, None)
+
+
+def _holds(path, token):
+    """Whether ``path`` is a folder (not a link elsewhere) that holds ``token``."""
+    if not token:
+        return False
     try:
         info = os.lstat(path)
         if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            return None                                 # FILE_ATTRIBUTE_REPARSE_POINT: a link elsewhere
+            return False                                # FILE_ATTRIBUTE_REPARSE_POINT: a link elsewhere
         with open(os.path.join(path, TOKEN), encoding="ascii") as f:
             found = f.read().strip()
     except (OSError, ValueError):
-        return None
-    return path if hmac.compare_digest(found, token) else None
+        return False
+    return hmac.compare_digest(found, token)
+
+
+def refresh_path():
+    """Add to this program's PATH what Windows' PATH has gained since the
+    program started (Windows does not tell programs that are running): a LaTeX
+    installed meanwhile, such as TeX Live, whose installer puts its programs on
+    the PATH, is then found without starting the app again."""
+    if not WINDOWS:
+        return
+    try:
+        import winreg
+    except ImportError:
+        return
+    have = os.environ.get("PATH", "")
+
+    def key(part):
+        return os.path.normcase(part.strip().rstrip("\\/"))
+    known = {key(p) for p in have.split(os.pathsep) if p.strip()}
+    new = []
+    for root, where in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                        (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(root, where) as k:
+                value, kind = winreg.QueryValueEx(k, "Path")
+            if kind == winreg.REG_EXPAND_SZ:
+                value = winreg.ExpandEnvironmentStrings(value)
+        except (OSError, TypeError, ValueError):
+            continue
+        if not isinstance(value, str):
+            continue
+        for part in value.split(os.pathsep):
+            if part.strip() and key(part) not in known:
+                known.add(key(part))
+                new.append(part.strip())
+    if new:
+        os.environ["PATH"] = os.pathsep.join([have] + new) if have else os.pathsep.join(new)
 
 
 def account_key():
@@ -424,10 +484,12 @@ class Latex:
         self.record = record
         self.private = folder is None
         self._trust = not self.private        # what is in the folder was put there by this account
+        self._token = None                    # private: the token in the folder (see recorded_folder)
+        self._folder_lock = threading.RLock()
         if self.private:
-            found = recorded_folder(record) if record else None
+            found, self._token = _recorded(record) if record else (None, None)
             self._trust = found is not None
-            folder = found or os.path.join(private_base() or ".", PRIVATE + secrets.token_hex(8))
+            folder = found or self._new_name()
         self.folder = folder                  # where TinyTeX goes
         self._lock = threading.Lock()
         self._check_lock = threading.Lock()   # one LaTeX tried out at a time
@@ -466,16 +528,44 @@ class Latex:
             self._checked.pop(engine, None)
             self._why.pop(engine, None)
 
+    @staticmethod
+    def _new_name():
+        return os.path.join(private_base() or ".", PRIVATE + secrets.token_hex(8))
+
+    def _mine(self):
+        """Whether what is in the folder was put there by this account.  In
+        ProgramData, checked each time: if the folder was deleted (by hand,
+        say), what was in it is forgotten, and TinyTeX goes into a new folder,
+        under a new name, when it is next needed; a folder that another account
+        makes under the old name is never used."""
+        if not self.private:
+            return True
+        with self._folder_lock:
+            if not self._trust:
+                return False
+            if _holds(self.folder, self._token):
+                return True
+            gone = os.path.normcase(self.folder) + os.sep
+            self._forget(*[e for e in list(self._checked) if os.path.normcase(e).startswith(gone)])
+            self._trust, self._token, self.folder = False, None, self._new_name()
+            return False
+
     def _own(self):
         """pdflatex of the TinyTeX the app downloaded, if there is one it can trust."""
-        path = own_engine(self.folder) if self._trust else None
+        path = own_engine(self.folder) if self._mine() else None
         return path or None
 
     def blocked(self):
         """Whether the TinyTeX the app downloaded was found not to run on this
         computer.  It is then neither tried again nor downloaded again by
         itself (every run would fetch it anew), only when the user asks."""
-        return self._trust and os.path.isfile(os.path.join(self.folder, BLOCKED))
+        return self._mine() and os.path.isfile(os.path.join(self.folder, BLOCKED))
+
+    def broken(self):
+        """blocked(), or found not to run by the last try when it could not be
+        marked so (a disk that is full, say)."""
+        state = self.download
+        return self.blocked() or bool(state and state["state"] == "failed" and state.get("kind") == "blocked")
 
     def _blocked_reason(self):
         try:
@@ -508,7 +598,7 @@ class Latex:
     def describe(self):
         """For the page: whether there is a LaTeX, and which; if not, why not.
         Only looks: a LaTeX found is tried out when it is first needed."""
-        blocked = self.blocked()
+        blocked = self.broken()
         path, kind = self._own(), "own"
         if not path or blocked or self._checked.get(path) is False:
             found = [p for p in system_engines() if self._checked.get(p) is not False]
@@ -558,6 +648,8 @@ class Latex:
             # A new download asked for and failed (the network, say): told too.
             lead = f"{failed} " if kind == "download" else ""
             return lead + self._broken_text(self._blocked_reason() or self._why.get(own)), True
+        if kind == "blocked":               # found not to run, and it could not be marked so: what the try found
+            return failed, True
         if kind == "cannot":
             return failed + (f" {other}." if other else ""), True
         if self.unsupported:
@@ -600,6 +692,7 @@ class Latex:
         try:
             if again:
                 self._forget()
+                refresh_path()                        # a LaTeX installed since the app started
                 engine, kind = self.engine(blocked_too=True)
                 if engine is not None:
                     if kind == "own":
@@ -643,7 +736,15 @@ class Latex:
         if not self.private:
             os.makedirs(self.folder, exist_ok=True)
             return
-        if self._trust:
+        with self._folder_lock:
+            self._make_private()
+
+    def _make_private(self):
+        if self._mine():
+            return
+        found, token = _recorded(self.record) if self.record else (None, None)
+        if found:                                     # made meanwhile by another copy of the app
+            self.folder, self._token, self._trust = found, token, True
             return
         base = private_base()
         if not base:
@@ -654,7 +755,7 @@ class Latex:
                 _make_private_folder(self.folder)
                 break
             except FileExistsError:                   # made by someone else: another name
-                self.folder = os.path.join(base, PRIVATE + secrets.token_hex(8))
+                self.folder = self._new_name()
             except Exception as exc:                  # noqa: BLE001 - told to the user
                 raise CannotHave(f"LaTeX could not be set up: the app could not make a folder of its own for it in "
                                  f"{base} ({exc}). Install MiKTeX (miktex.org), which the app then uses.") from None
@@ -665,11 +766,13 @@ class Latex:
         try:
             with open(os.path.join(self.folder, TOKEN), "w", encoding="ascii") as f:
                 f.write(token + "\n")
-            _write_record(self.record, os.path.basename(self.folder), token)
+            if self.record:
+                _write_record(self.record, os.path.basename(self.folder), token)
         except OSError as exc:
             shutil.rmtree(self.folder, ignore_errors=True)
+            self.folder = self._new_name()
             raise _disk_error(exc, "LaTeX could not be set up: the app could not note where it keeps it") from None
-        self._trust = True
+        self._token, self._trust = token, True
 
     def _get_tinytex(self, state):
         """Download TinyTeX (or use the archive kept from before) and unpack it into the folder."""

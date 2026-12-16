@@ -9,7 +9,9 @@ and matrices laid out correctly.
 import io
 import math
 import random
+import re
 import unicodedata
+from collections import Counter
 
 import cv2
 import numpy as np
@@ -383,15 +385,21 @@ def render_page(doc, index, profile, zoom, rng, mess, paper, frame=None):
         last[ch] = g["id"]
         # One sample written larger or smaller than the others of its
         # character is brought to their usual size, so that it does not stand
-        # out: by its height, or by its width for flat marks such as a dash.
+        # out: by its height above the line (a tail taken further below it,
+        # as in a long-stemmed p or y, is not made smaller for that), by its
+        # whole height for marks below or across the line, or by its width
+        # for flat marks such as a dash.
         if ch not in usual:
+            ma = float(np.median([v["asc"] for v in var]))
             mh = float(np.median([v["asc"] + v["desc"] for v in var]))
             mw = float(np.median([v["w"] for v in var]))
-            usual[ch] = None if max(mh, mw) < 0.15 else ("h", mh) if mh >= 0.6 * mw else ("w", mw)
+            usual[ch] = (None if max(mh, mw) < 0.15 else ("w", mw) if mh < 0.6 * mw
+                         else ("a", ma) if ma >= max(0.5 * mh, 0.15) else ("h", mh))
         if usual[ch] is None:
             return g                                        # dots and commas: small anyway
         by, size = usual[ch]
-        k = min(max(size / max(g["asc"] + g["desc"] if by == "h" else g["w"], 1e-6), 0.75), 1.33)
+        now = g["asc"] if by == "a" else g["asc"] + g["desc"] if by == "h" else g["w"]
+        k = min(max(size / max(now, 1e-6), 0.75), 1.33)
         # ... and a character as a whole to about the height of the others of
         # its kind: capitals, digits, small letters (see profile.SIZE_KINDS).
         if unicodedata.normalize("NFKC", ch) == g["char"]:
@@ -716,20 +724,11 @@ def body_size(doc, pages=6):
     return max(sizes, key=sizes.get) if sizes else None
 
 
-def _off_page(page):
-    """Where words run past the edge of the page, as counts: (in the text,
-    past a side; in the text, past the top or bottom; in a header or footer
-    line, such as the page number).  They are cut off on the sheet too.  In
-    LaTeX a line too wide for the page (often a long equation, written larger
-    than it was planned for) sticks out into the margin and, when the margin
-    is narrow, beyond it; a heading or a figure too tall for a small page
-    runs past its bottom; and a page number put farther below the text than a
-    small page's margin is (LaTeX's own footskip) lies below the page.  Text
-    the PDF itself clips away (the part of a picture trimmed off with
-    \\includegraphics[clip]) is not counted: it is not shown anyway."""
+def _rows(page):
+    """The page's words, and its lines grouped into rows side by side:
+    [top, bottom, the keys of their lines], from the top down."""
     if page.rotation:
-        return 0, 0, 0
-    r = page.rect
+        return [], []
     # TEXTFLAGS_WORDS holds TEXT_CLIP (TEXT_MEDIABOX_CLIP before PyMuPDF 1.26): text the
     # PDF clips is left out; the infinite rectangle keeps the words outside the page.
     words = page.get_text("words", clip=pymupdf.INFINITE_RECT(), flags=pymupdf.TEXTFLAGS_WORDS)
@@ -737,21 +736,89 @@ def _off_page(page):
     for w in words:
         top, bottom = lines.get((w[5], w[6]), (w[1], w[3]))
         lines[(w[5], w[6])] = (min(top, w[1]), max(bottom, w[3]))
-    rows = []                                       # lines side by side: [top, bottom, their keys]
+    rows = []
     for key, (top, bottom) in sorted(lines.items(), key=lambda kv: kv[1][0]):
         if rows and top < rows[-1][1]:
             rows[-1][1] = max(rows[-1][1], bottom)
             rows[-1][2].add(key)
         else:
             rows.append([top, bottom, {key}])
-    # A header or a footer: the row highest or lowest on the page, apart from the next one
-    # by more than its own height.
+    return words, rows
+
+
+def _row_text(words, keys):
+    return " ".join(w[4] for w in sorted((w for w in words if (w[5], w[6]) in keys), key=lambda w: (w[1], w[0])))
+
+
+def _unnumbered(text):
+    """A row's text without its numbers: a running head or foot, whose page number changes."""
+    return " ".join(re.sub(r"\d+", "", text).split()).lower()
+
+
+_PAGE_WORDS = {"page", "p.", "of", "-", "\u2013", "\u2014", "|", "/"}
+
+
+def _page_number(text):
+    """Whether a row is only a page number: 2, ii, Page 2, Page 2 of 7, - 2 -."""
+    tokens = text.lower().split()
+    numbers = [t for t in tokens if re.fullmatch(r"\d+|[ivxlc]{1,6}", t)]
+    return 0 < len(tokens) <= 5 and bool(numbers) and all(t in numbers or t in _PAGE_WORDS for t in tokens)
+
+
+def _edge_blocks(rows, top):
+    """Where a header (``top``) or a footer could be: the highest (or lowest)
+    one, two and three rows of the page, each as (the keys of its lines, see
+    _rows; its row nearest the text).  The rest of the page is always left:
+    a page of one row has none."""
+    order = rows if top else rows[::-1]
+    blocks, keys = [], set()
+    for row in order[:min(3, len(order) - 1)]:
+        keys = keys | row[2]
+        blocks.append((frozenset(keys), row))
+    return blocks
+
+
+def _running(pages):
+    """How many pages begin, and how many end, with each text of one, two or
+    three lines (its numbers left out): headers and footers are the same on
+    page after page.  ``pages``: (words, rows) of each page (see _rows)."""
+    heads, feet = Counter(), Counter()
+    for words, rows in pages:
+        for top, seen in ((True, heads), (False, feet)):
+            for keys, _ in _edge_blocks(rows, top):
+                seen[_unnumbered(_row_text(words, keys))] += 1
+    return heads, feet
+
+
+def _off_page(page, words, rows, running):
+    """Where words run past the edge of the page, as counts: (in the text,
+    past a side; in the text, past the top or bottom; in a header or footer
+    line, such as the page number).  They are cut off on the sheet too.  In
+    LaTeX a line too wide for the page (often a long equation, written larger
+    than it was planned for) sticks out into the margin and, when the margin
+    is narrow, beyond it; a heading or a figure too tall for a small page
+    runs past its bottom; and a header or footer too long for a small page,
+    or a page number put farther below the text than a small page's margin
+    is (LaTeX's own footskip), lies past its edge.  Text the PDF itself clips
+    away (the part of a picture trimmed off with \\includegraphics[clip]) is
+    not counted: it is not shown anyway.
+
+    A header or a footer is the highest or lowest lines on the page (up to
+    three) that are either only a page number, or the same (but for their
+    numbers) as on another page (``running``, see _running) and begin on the
+    page: a page's last line of text, or a display ending it, is neither,
+    nor is text that runs off the page below the page number."""
+    if page.rotation:
+        return 0, 0, 0
+    r = page.rect
     furniture = set()
-    if len(rows) > 1:
-        if rows[1][0] - rows[0][1] > rows[0][1] - rows[0][0]:
-            furniture |= rows[0][2]
-        if rows[-1][0] - rows[-2][1] > rows[-1][1] - rows[-1][0]:
-            furniture |= rows[-1][2]
+    for top, seen in zip((True, False), running):
+        for keys, inner in reversed(_edge_blocks(rows, top)):   # the most lines that are one
+            text = _row_text(words, keys)
+            begins = inner[1] > r.y0 if top else inner[0] < r.y1
+            if _page_number(text) or (begins and seen[_unnumbered(text)] > 1):
+                furniture |= keys
+                break
     side = end = edge = 0
     for w in words:
         across = w[2] > r.x1 + 1 or w[0] < r.x0 - 1
@@ -762,6 +829,69 @@ def _off_page(page):
             side += across
             end += down and not across
     return side, end, edge
+
+
+def _crowded(page, words):
+    """Whether words are written over each other, or a rule runs through them,
+    near the top or the bottom of the page: a header or a footer too long for
+    the page.  fancyhdr sets the parts of one that do not fit side by side over
+    each other, and a part that takes two lines pushes the header, with the
+    rule under it, onto the text.  Only words of two letters or more count
+    (not the marks and limits of formulas), and not a word drawn twice over
+    itself (bold made so); and a page number written over the text (a page
+    holding more than fits, such as a chapter's first page on a small page)."""
+    if page.rotation:
+        return False
+    r = page.rect
+    near = (r.y0 + 0.25 * r.height, r.y1 - 0.25 * r.height)       # the top and the bottom quarter
+
+    def edgeward(top, bottom):
+        return bottom < near[0] or top > near[1]
+    boxes = sorted((w for w in words if sum(c.isalpha() for c in w[4]) >= 2 and w[2] > w[0] and w[3] > w[1]
+                    and edgeward(w[1], w[3])), key=lambda w: w[0])
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1:]:
+            if b[0] >= a[2]:
+                break
+            across = min(a[2], b[2]) - b[0]
+            down = min(a[3], b[3]) - max(a[1], b[1])
+            if across <= 0 or down <= 0:
+                continue
+            small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+            both = across * down
+            if both >= 0.25 * small and not (a[4] == b[4] and both >= 0.8 * small):
+                return True
+    for n in words:
+        if not (re.fullmatch(r"\d+|[ivxlc]{2,6}", n[4]) and edgeward(n[1], n[3])):
+            continue                                # only a page number
+        size = max((n[2] - n[0]) * (n[3] - n[1]), 1e-6)
+        for w in words:
+            if w is n or not any(c.isalnum() for c in w[4]):
+                continue
+            across = min(n[2], w[2]) - max(n[0], w[0])
+            down = min(n[3], w[3]) - max(n[1], w[1])
+            if across > 0 and down > 0 and across * down >= 0.4 * size:
+                return True
+    try:
+        drawings = page.get_drawings()
+    except Exception:                               # noqa: BLE001 - only this check is skipped
+        return False
+    for d in drawings:
+        for item in d.get("items", ()):
+            if item[0] == "l":
+                (x0, x1), (y0, y1) = sorted((item[1].x, item[2].x)), sorted((item[1].y, item[2].y))
+            elif item[0] == "re":
+                x0, y0, x1, y1 = item[1].x0, item[1].y0, item[1].x1, item[1].y1
+            else:
+                continue
+            if y1 - y0 > 2 or x1 - x0 < 0.3 * r.width or not edgeward(y0, y1):
+                continue                            # only long, thin, level rules
+            y = (y0 + y1) / 2
+            through = [w for w in boxes if w[0] < x1 and w[2] > x0
+                       and w[1] + 0.3 * (w[3] - w[1]) < y < w[3] - 0.3 * (w[3] - w[1])]
+            if len(through) >= 2:
+                return True
+    return False
 
 
 def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
@@ -779,9 +909,12 @@ def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
     out = pymupdf.open()
     report = {"pages": 0, "handwritten": 0, "kept": 0, "missing": {}, "enlarged": 0, "shrunk": 0,
               "scale": 1.0, "other_scale": 0, "off_page": [], "off_page_side": [],
-              "off_page_end": [], "off_page_furniture": [], "off_page_more": 0}
+              "off_page_end": [], "off_page_furniture": [], "off_page_more": 0,
+              "crowded": [], "crowded_more": 0}
     scales = {}                                     # scale -> pages written at it
     total = len(src) if max_pages is None else min(len(src), max_pages)
+    texts = [_rows(src[i]) for i in range(total)]
+    running = _running(texts)
     for i in range(total):
         rect = src[i].rect
         sw, sh, scale = _sheet(rect.width, rect.height, page_size)
@@ -801,7 +934,13 @@ def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
         scale = round(scale, 2) if abs(scale - 1) > 0.01 else 1.0
         scales[scale] = scales.get(scale, 0) + 1
         report["pages"] += 1
-        side, end, furniture = _off_page(src[i])
+        words, rows = texts[i]
+        side, end, furniture = _off_page(src[i], words, rows, running)
+        if _crowded(src[i], words):
+            if len(report["crowded"]) < 50:
+                report["crowded"].append(i + 1)
+            else:
+                report["crowded_more"] += 1
         if side or end or furniture:
             # Page numbers, as people count them: the first 50, and how many more.
             if len(report["off_page"]) < 50:

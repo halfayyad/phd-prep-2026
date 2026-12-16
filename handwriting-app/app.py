@@ -852,7 +852,7 @@ def convert():
 
 
 # ---------------------------------------------------------------- solving questions
-_latex = tex.Latex(TEX, record=os.path.join(DATA, tex.RECORD))
+_latex = tex.Latex(TEX, record=tex.account_record() or os.path.join(DATA, tex.RECORD))
 _solves = OrderedDict()                         # run id -> state, oldest first; each also kept on disk
 _solves_lock = threading.Lock()
 _solving = threading.Lock()                     # one run with Claude at a time
@@ -1269,7 +1269,7 @@ def _prepare_latex():
     """While Claude works: try out the LaTeX there is, or start downloading one."""
     try:
         engine, _ = _latex.engine()
-        if (engine is None and not _latex.describe()["downloading"] and not _latex.blocked()
+        if (engine is None and not _latex.describe()["downloading"] and not _latex.broken()
                 and not _latex.unsupported):
             _latex.fetch(wait=False)
     except Exception:                                           # noqa: BLE001 - tried again when needed
@@ -1334,8 +1334,8 @@ def _solve_run(run, blocks):
             run["cost_floor"] = True                  # a reply cut off: Anthropic never said the whole cost
         if getattr(exc, "body", None):
             run.update(body=exc.body, warning=exc.note)
-        elif getattr(exc, "note", None):
-            run.update(warning=exc.note)            # the questions all sent: they may be charged for
+        elif getattr(exc, "note", None):             # a request all sent: it may be charged for
+            run["warning"] = " ".join(filter(None, [run.get("warning"), exc.note]))
         run.update(state="stopped", step="Stopped", detail="", error=None)
     except (solver.SolveError, tex.TexError) as exc:
         _add_cost(run, exc)
@@ -1388,7 +1388,7 @@ def _wait_for_latex(run, since):
         engine, _ = _latex.engine(stopped)
         if engine is not None:
             return engine
-        if _latex.blocked() or _latex.unsupported:  # not downloaded again: it would not run either
+        if _latex.broken() or _latex.unsupported:   # not downloaded again: it would not run either
             raise tex.TexError(_latex.problem())
         state = _latex.download
         if state is None or state["state"] != "running":
@@ -1422,60 +1422,80 @@ def _typeset_and_write(run, client, since):
     previous = None         # the version Claude was last asked to correct: (body, source, errors, wide)
     unfixed = None          # why Claude could not correct the LaTeX
     notes = [run["answers_note"]] if run.get("answers_note") else []        # answers missing, say
-    for attempt in range(4):
-        if stopped():
-            raise solver.Stopped()
-        source, first = solver.document(run["body"], size, sheet)
-        _write_solve_file(run, "tex", source)
-        run.update(step="Typesetting the answers", detail="")
-        try:
-            pdf, log = tex.run_latex(engine, source, stopped=stopped)
-        except (tex.TexError, tex.Stopped) as exc:
-            if attempt == 0:
-                raise
-            # Claude's correction does not typeset at all (LaTeX did not finish with it, say), or
-            # the user stopped LaTeX on it: the best version before it is kept, and its LaTeX shown.
-            if best is not None:
-                run["body"], source = best[4], best[5]
-            else:
-                run["body"], source = previous[0], previous[1]
-            _write_solve_file(run, "tex", source)
-            _save_run(run)
-            if isinstance(exc, tex.Stopped):
-                raise
-            pdf = None
-            if best is None:                        # the version before it did not typeset either
-                errors, wide = previous[2], previous[3]
-                unfixed = "LaTeX could not typeset its correction: " + str(exc).split(". ")[0].rstrip(".")
-            break
-        errors, wide = tex.problems(log, first)
-        wide = [(n, pt) for n, pt in wide if pt > too_wide]
-        if pdf is not None and (best is None or (len(errors), len(wide)) <= best[0]):
-            best = ((len(errors), len(wide)), pdf, errors, wide, run["body"], source)
-        if (not errors and not wide) or client is None or attempt == 3:
-            break
-        if stopped():
-            raise solver.Stopped()
-        what = f"LaTeX stopped at line {errors[0][0]}" if errors and errors[0][0] else \
-            "LaTeX reported a problem" if errors else "Some lines are too wide for the page"
-        run.update(step=f"{what}: Claude is correcting it", detail=f"Correction {attempt + 1} of 3")
-        previous = (run["body"], source, errors, wide)
-        try:
-            body, dollars = solver.fix(client, run["body"], errors, wide, size, sheet,
-                                       _claude_progress(run, stopped, False), stopped)
-        except solver.Stopped:
-            raise
-        except Exception as exc:                    # noqa: BLE001 - the answers as they are, with why
-            _add_cost(run, exc)
-            unfixed = str(exc) if isinstance(exc, solver.SolveError) else _claude_error(exc)
-            if unfixed is None:
-                app.logger.exception("correcting the LaTeX failed")
-                unfixed = f"something went wrong: {exc}"
-            unfixed = unfixed.rstrip(".")
-            break
-        run["dollars"] += dollars
+
+    def keep_before():
+        """Claude's last correction is not used (it does not typeset, or the
+        run was stopped before it was known how it typesets): the version that
+        typeset best before it is kept, with its LaTeX shown."""
+        nonlocal source
+        if previous is None:                        # no correction asked yet: the answers are as they were
+            return False
+        body, source = (best[4], best[5]) if best is not None else (previous[0], previous[1])
+        changed = body != run["body"]
         run["body"] = body
+        _write_solve_file(run, "tex", source)
         _save_run(run)
+        return changed
+
+    source = None
+    try:
+        for attempt in range(4):
+            if stopped():
+                raise solver.Stopped()
+            source, first = solver.document(run["body"], size, sheet)
+            _write_solve_file(run, "tex", source)
+            run.update(step="Typesetting the answers", detail="")
+            try:
+                pdf, log = tex.run_latex(engine, source, stopped=stopped)
+            except tex.TexError as exc:
+                if attempt == 0:
+                    raise
+                # Claude's correction does not typeset at all (LaTeX did not finish with it, say):
+                # the best version before it is kept, and its LaTeX shown.
+                keep_before()
+                pdf = None
+                if best is None:                        # the version before it did not typeset either
+                    errors, wide = previous[2], previous[3]
+                    unfixed = "LaTeX could not typeset its correction: " + str(exc).split(". ")[0].rstrip(".")
+                break
+            errors, wide = tex.problems(log, first)
+            wide = [(n, pt) for n, pt in wide if pt > too_wide]
+            if pdf is not None and (best is None or (len(errors), len(wide)) <= best[0]):
+                best = ((len(errors), len(wide)), pdf, errors, wide, run["body"], source)
+            if (not errors and not wide) or client is None or attempt == 3:
+                break
+            if stopped():
+                raise solver.Stopped()
+            what = f"LaTeX stopped at line {errors[0][0]}" if errors and errors[0][0] else \
+                "LaTeX reported a problem" if errors else "Some lines are too wide for the page"
+            run.update(step=f"{what}: Claude is correcting it", detail=f"Correction {attempt + 1} of 3")
+            previous = (run["body"], source, errors, wide)
+            try:
+                body, dollars = solver.fix(client, run["body"], errors, wide, size, sheet,
+                                           _claude_progress(run, stopped, False), stopped)
+            except solver.Stopped:
+                raise
+            except Exception as exc:                    # noqa: BLE001 - the answers as they are, with why
+                _add_cost(run, exc)
+                unfixed = str(exc) if isinstance(exc, solver.SolveError) else _claude_error(exc)
+                if unfixed is None:
+                    app.logger.exception("correcting the LaTeX failed")
+                    unfixed = f"something went wrong: {exc}"
+                unfixed = unfixed.rstrip(".")
+                break
+            run["dollars"] += dollars
+            run["body"] = body
+            _save_run(run)
+    except (solver.Stopped, tex.Stopped):
+        # Stopped while Claude or LaTeX worked on a correction, or between the two: what is kept
+        # is what is known to typeset best, not the correction (which may typeset worse, or not at all).
+        if keep_before():
+            run["warning"] = " ".join(filter(None, [run.get("warning"), (
+                "The LaTeX below is the version that typeset best before you stopped; you can typeset it again."
+                if best is not None else
+                "The LaTeX below is the version from before Claude's last correction, which had not been "
+                "typeset when you stopped; you can typeset it again.")]))
+        raise
     if best is not None and best[1] is not pdf:
         # Claude's last correction typeset worse than what came before: that is used.
         _, pdf, errors, wide, run["body"], source = best

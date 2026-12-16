@@ -158,10 +158,13 @@ def page_furniture(margin_pt, base, k, header=True):
     margin is narrow, so that they stay at least EDGE_IN from the edge of the
     sheet; where that leaves too little room, inside the margin (geometry's
     includehead, includefoot).  The header gets room for a line of text, as
-    fancyhdr needs, and the page number at least a line below the text.
+    fancyhdr needs, and the page number a line below the text and more: a
+    page can end with a display that reaches below the line (a fraction's
+    denominator), and the page number would then read as part of it.
     Without a ``header`` (the answers have none), no room is kept for one.
     sizeSnippet in static/app.js does the same: keep the two in step."""
     room = 1.25 * base + 1
+    below = room + 0.6 * base                       # the least footskip: a line, and a display's depth
     edge = EDGE_IN * 72 / k
     include = ""
     headsep = min(HEADSEP_PT, 0.4 * margin_pt)
@@ -170,9 +173,9 @@ def page_furniture(margin_pt, base, k, header=True):
         headsep = min(headsep, head_fits)
     elif header:
         include += ",includehead"
-    footskip = max(room, min(FOOTSKIP_PT, 0.6 * margin_pt))
+    footskip = max(below, min(FOOTSKIP_PT, 0.6 * margin_pt))
     foot_fits = margin_pt - edge - 0.3 * base       # the most footskip can be (0.3 for the figures' depth)
-    if foot_fits >= room:
+    if foot_fits >= below:
         footskip = min(footskip, foot_fits)
     else:
         include += ",includefoot"
@@ -762,7 +765,13 @@ def fix(client, body, errors, wide, size_pt, sheet, progress, stopped):
     found += [f"- Line {n} is {pt:.0f}pt too wide for the page.{show(n)}" for n, pt in wide]
     content = [{"type": "text", "text": "Problems (line numbers count the lines of the body from 1):\n"
                 + "\n".join(found) + "\n\nThe body:\n\n" + body}]
-    text, dollars, end = _ask(client, FIX_SYSTEM.format(chars=chars), content, FIX_EFFORT, progress, stopped)
+    try:
+        text, dollars, end = _ask(client, FIX_SYSTEM.format(chars=chars), content, FIX_EFFORT, progress, stopped)
+    except Stopped as exc:
+        if exc.note:                        # what was sent is the LaTeX to correct, not the questions
+            exc.note = ("Claude's correction had been asked for in full when you stopped, so Anthropic may "
+                        "charge for reading the LaTeX; it had not said how much.")
+        raise
     if end == "max_tokens":
         raise SolveError("Claude's correction was too long to finish.", dollars)
     if end == "broken":
