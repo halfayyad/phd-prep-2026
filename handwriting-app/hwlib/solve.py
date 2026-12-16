@@ -3,7 +3,9 @@ a small page and written out by hand on a full sheet (see render.convert_pdf).
 """
 import base64
 import io
+import os
 import re
+import socket
 import threading
 import time
 
@@ -17,6 +19,8 @@ MAX_TOKENS = 128000                    # the most Claude Opus 5.5 writes in one 
 FALLBACKS = "server-side-fallback-2026-07-01"   # beta: a declined request is retried on another model
 TRIES = 4                              # a request Anthropic turns away for now (busy...) is sent up to 4 times
 CHARS_PER_TOKEN = 4                    # for the least a reply cut off cost: what it wrote, in tokens
+PIECE = 16 * 1024                      # bytes of the questions sent at a time: Stop is heard between pieces
+STOP_WAIT = 3                          # seconds Stop waits for the start of a reply that is coming (its cost)
 # Dollars per million tokens (input, output), for the estimate shown after a run.
 PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-opus-5": (5.0, 25.0), "claude-opus-4-8": (5.0, 25.0),
           "claude-opus-4-7": (5.0, 25.0), "claude-sonnet-5-5": (2.0, 10.0), "claude-sonnet-5": (2.0, 10.0),
@@ -120,17 +124,30 @@ class SolveError(Exception):
         self.floor = floor
 
 
+class Unfinished(SolveError):
+    """Claude's reply ended before it had finished one answer: what it wrote
+    (``body``) is kept to be looked at, not typeset, nor sent back to Claude
+    for corrections."""
+
+    def __init__(self, message, dollars, floor, body):
+        super().__init__(message, dollars, floor)
+        self.body = body
+
+
 class Stopped(Exception):
     """The user stopped the run.  ``dollars``: the least the request that was
     cut off costs (the questions it had read, and what it had written);
     ``text``: what it had written.  solve() adds ``body`` and ``note``: the
-    answers kept for typesetting, and what to tell the user about them."""
+    answers kept for typesetting, and what to tell the user about them.
+    ``note`` is also set when the questions had all been sent but what reading
+    them cost was not known yet."""
 
-    def __init__(self, dollars=0.0, text=""):
+    def __init__(self, dollars=0.0, text="", note=None):
         super().__init__("stopped")
         self.dollars = dollars
         self.text = text
-        self.body = self.note = None
+        self.body = None
+        self.note = note
 
 
 def page_furniture(margin_pt, base, k, header=True):
@@ -450,15 +467,99 @@ def _retry_wait(exc, attempt):
     return min(0.5 * 2 ** attempt, 8.0)
 
 
+class _Abandoned(Exception):
+    """Raised in a request's own thread: Stop came before the questions were all sent."""
+
+
+class _Recording:
+    """The library's network backend, which hands each connection it opens to
+    ``opened`` (see _ask_once) before it is used."""
+
+    def __init__(self, backend, opened):
+        self._backend, self._opened = backend, opened
+
+    def connect_tcp(self, *args, **kwargs):
+        stream = self._backend.connect_tcp(*args, **kwargs)
+        self._opened(stream)
+        return stream
+
+    def __getattr__(self, name):
+        return getattr(self._backend, name)
+
+
 def _ask_once(client, system, content, effort, progress, stopped):
     """One try of _ask.  The request runs in a thread of its own, so that Stop
     works at once, even while Claude thinks and nothing arrives (the stream
-    then carries only pings, which the library does not pass on).  It has a
-    connection of its own, which Stop cuts off wherever the request is: while
-    the questions are still being sent, they never reach Anthropic."""
+    then carries only pings, which the library does not pass on).
+
+    Stop never closes the request's connection from here: a socket closed in
+    one thread while another still uses it frees its number, which the next
+    file or connection opened may get, and then receive what the other thread
+    goes on writing.  Instead it shuts the connection down through a second
+    handle on it (see _twin), taken as it is opened, which wakes the request's
+    thread wherever it waits; that thread closes it.  The questions are sent
+    in pieces, and none is sent once Stop is pressed: questions still being
+    sent never reach Anthropic whole, and cost nothing.  Once the last piece
+    has gone, Anthropic reads them and charges for it; if its reply has begun
+    to come, Stop waits a moment for the start of it, which says what."""
     import anthropic
-    box, done = {"parts": []}, threading.Event()
-    http = anthropic.DefaultHttpxClient()
+    import httpx2
+    box, done, lock = {"parts": [], "twins": []}, threading.Event(), threading.Lock()
+
+    class Pieces(httpx2.SyncByteStream):
+        def __init__(self, data):
+            self.data = data
+
+        def __iter__(self):
+            for start in range(0, len(self.data), PIECE):
+                with lock:                       # Stop sees either this piece unsent, or the last one sent
+                    if box.get("abandoned"):
+                        raise _Abandoned()
+                    if start + PIECE >= len(self.data):
+                        box["sent"] = True       # the last piece: once it is written, Anthropic has them all
+                yield self.data[start:start + PIECE]
+
+    def opened(stream):
+        twin = _twin(stream.get_extra_info("socket"))
+        with lock:
+            if twin is not None:
+                box["twins"].append(twin)
+            abandoned = box.get("abandoned")
+        if abandoned:                            # stopped while the connection was being made
+            _close(stream)
+            raise _Abandoned()
+
+    def on_request(request):
+        request.stream = Pieces(request.read())
+
+    def on_response(response):
+        with lock:
+            box["responded"] = True
+            if box["twins"]:
+                return
+        network = response.extensions.get("network_stream")     # if opened() was not told (see below)
+        twin = _twin(network.get_extra_info("socket")) if network is not None else None
+        with lock:
+            if twin is not None:
+                box["twins"].append(twin)
+
+    def shut():
+        with lock:
+            for twin in box["twins"]:
+                try:
+                    twin.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    http = anthropic.DefaultHttpxClient(event_hooks={"request": [on_request], "response": [on_response]})
+    # Each connection the library opens is handed to opened(): through the backend of its pools
+    # (not a documented part of the library: without it, the reply's connection is taken when it
+    # begins to come, from its "network_stream").
+    for transport in [getattr(http, "_transport", None), *getattr(http, "_mounts", {}).values()]:
+        pool = getattr(transport, "_pool", None)
+        backend = getattr(pool, "_network_backend", None)
+        if backend is not None and hasattr(backend, "connect_tcp"):
+            pool._network_backend = _Recording(backend, opened)
 
     def work():
         written = 0
@@ -470,7 +571,6 @@ def _ask_once(client, system, content, effort, progress, stopped):
                     thinking={"type": "adaptive"}, output_config={"effort": effort},
                     messages=[{"role": "user", "content": content}],
                     betas=[FALLBACKS], fallbacks="default") as stream:
-                box["stream"] = stream
                 for event in stream:
                     if event.type == "message_start":
                         box["started"] = event.message          # what it costs is known from here
@@ -490,15 +590,29 @@ def _ask_once(client, system, content, effort, progress, stopped):
             box["error"] = exc
         finally:
             _close(http)
+            with lock:
+                twins, box["twins"] = box["twins"], []
+            _close(*twins)
             done.set()
 
     threading.Thread(target=work, daemon=True).start()
     while not done.wait(0.2):
         if stopped():
-            box["abandoned"] = True
-            threading.Thread(target=_close, args=(box.get("stream"), http), daemon=True).start()
-            done.wait(2.0)                         # what had arrived when it was cut off is counted
-            raise Stopped(_least_cost(box), "".join(box["parts"]))
+            with lock:
+                box["abandoned"] = True
+                sent = box.get("sent")
+            waited = 0.0
+            while sent and box.get("responded") and "started" not in box and not done.is_set() and waited < STOP_WAIT:
+                time.sleep(0.1)                   # its reply is coming: the start of it says what reading cost
+                waited += 0.1
+            shut()
+            if box.get("responded"):
+                done.wait(2.0)                    # what had arrived when it was cut off is counted
+            note = None
+            if sent and "started" not in box:
+                note = ("The questions had all been sent when you stopped, so Anthropic may charge for "
+                        "reading them; it had not said how much.")
+            raise Stopped(_least_cost(box), "".join(box["parts"]), note)
     if stopped():
         dollars = cost(box["final"].usage, box["final"].model) if "final" in box else _least_cost(box)
         raise Stopped(dollars, "".join(box["parts"]))
@@ -533,6 +647,19 @@ def _ask_once(client, system, content, effort, progress, stopped):
     if not text.strip():
         raise SolveError("Claude sent back no answers. Try again.", dollars)
     return text, dollars, "max_tokens" if final.stop_reason == "max_tokens" else None
+
+
+def _twin(sock):
+    """A second handle on the socket ``sock``, of this program's own, for Stop
+    to shut its connection down from another thread (see _ask_once): the
+    handle the request's thread uses may be closed meanwhile, and its number
+    given to another file.  None if the system does not give one."""
+    try:
+        if os.name == "nt":
+            return socket.fromshare(socket.socket.share(sock, os.getpid()))
+        return socket.socket(fileno=os.dup(socket.socket.fileno(sock)))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
 
 
 def _close(*things):
@@ -586,16 +713,17 @@ def solve(client, blocks, copy_questions, size_pt, sheet, progress, stopped):
             exc.body, exc.note = _stopped_body(exc.text)
         raise
     note = None
-    if end == "max_tokens":
-        text, last = _complete_part(text)
-        note = (f"Claude ran out of room after {last}: send the questions after it again, on their own."
-                if last else "Claude ran out of room, so the end of the answers is missing: "
-                             "send fewer questions at a time.")
-    elif end == "broken":
-        text, last = _complete_part(text)
-        note = (f"Claude's reply broke off after {last}: send the questions after it again, on their own."
-                if last else "Claude's reply broke off, so the end of the answers is missing: "
-                             "send the questions again.")
+    if end in ("max_tokens", "broken") and _complete_part(text)[1] is None:
+        # Not even the first answer is finished: it is not typeset (nor sent back to Claude for
+        # corrections, which would be paid for), only kept to be looked at.
+        why = " ran out of room" if end == "max_tokens" else "'s reply broke off"
+        raise Unfinished(f"Claude{why} before it had finished the first answer, so nothing was typeset"
+                         + (": send fewer questions at a time." if end == "max_tokens" else ". Send the questions again.")
+                         + " What it had written is below.", dollars, end == "broken", clean_body(text))
+    if end in ("max_tokens", "broken"):
+        text, last = _complete_part(text)             # the answers finished, up to the one cut off
+        what = "Claude ran out of room" if end == "max_tokens" else "Claude's reply broke off"
+        note = f"{what} after {last}: send the questions after it again, on their own."
     return clean_body(text), dollars, note, end == "broken"
 
 

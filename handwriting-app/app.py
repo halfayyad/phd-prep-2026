@@ -52,7 +52,7 @@ BROUGHT = os.path.join(DATA, "brought-over.txt")  # the installer adds the profi
 # data folder, which is kept when the app is removed).
 CLAUDE_KEY = os.path.join(DATA, "claude.json")
 SOLUTIONS = os.path.join(DATA, "solutions")
-TEX = os.environ.get("HW_TEX") or tex.folder(HERE)
+TEX = os.environ.get("HW_TEX") or tex.folder(HERE)   # None: a folder of this account's own in ProgramData
 ACCOUNT = tex.account_key()     # the Windows account this copy runs for (see /api/meta)
 
 # On Windows the registry can map these extensions to types browsers reject.
@@ -443,10 +443,10 @@ def quit_app():
     browsers do not let pages of other sites send the extra header."""
     if request.remote_addr not in ("127.0.0.1", "::1") or request.headers.get("X-Handwriting-App") != "quit":
         abort(403)
-    if _busy():
-        # Answers being made (paid for) or LaTeX being set up would be lost: the
-        # installer waits, and asks again (see close_running_app).
-        return jsonify(busy=True, error="The app is making answers or setting up LaTeX."), 409
+    if _busy(download=False):
+        # Answers being made (paid for) would be lost: the installer waits, and asks
+        # again (see close_running_app).  A LaTeX download is started again later.
+        return jsonify(busy=True, error="The app is making answers."), 409
 
     def stop():
         print("Asked to stop; stopping.", flush=True)
@@ -852,7 +852,7 @@ def convert():
 
 
 # ---------------------------------------------------------------- solving questions
-_latex = tex.Latex(TEX)
+_latex = tex.Latex(TEX, record=os.path.join(DATA, tex.RECORD))
 _solves = OrderedDict()                         # run id -> state, oldest first; each also kept on disk
 _solves_lock = threading.Lock()
 _solving = threading.Lock()                     # one run with Claude at a time
@@ -1334,9 +1334,13 @@ def _solve_run(run, blocks):
             run["cost_floor"] = True                  # a reply cut off: Anthropic never said the whole cost
         if getattr(exc, "body", None):
             run.update(body=exc.body, warning=exc.note)
+        elif getattr(exc, "note", None):
+            run.update(warning=exc.note)            # the questions all sent: they may be charged for
         run.update(state="stopped", step="Stopped", detail="", error=None)
     except (solver.SolveError, tex.TexError) as exc:
         _add_cost(run, exc)
+        if getattr(exc, "body", None):              # a first answer Claude did not finish: kept to look at
+            run.update(body=exc.body)
         run.update(state="failed", step="Stopped", detail="", error=str(exc))
     except Exception as exc:                                    # noqa: BLE001 - told to the user
         _add_cost(run, exc)
@@ -1415,6 +1419,7 @@ def _typeset_and_write(run, client, since):
     engine = _wait_for_latex(run, since)
     pdf = errors = wide = None
     best = None             # the try that typeset with the fewest problems: (problems, pdf, errors, wide, body, source)
+    previous = None         # the version Claude was last asked to correct: (body, source, errors, wide)
     unfixed = None          # why Claude could not correct the LaTeX
     notes = [run["answers_note"]] if run.get("answers_note") else []        # answers missing, say
     for attempt in range(4):
@@ -1425,12 +1430,23 @@ def _typeset_and_write(run, client, since):
         run.update(step="Typesetting the answers", detail="")
         try:
             pdf, log = tex.run_latex(engine, source, stopped=stopped)
-        except tex.TexError as exc:
+        except (tex.TexError, tex.Stopped) as exc:
             if attempt == 0:
                 raise
-            # Claude's correction does not typeset at all (LaTeX did not finish with it, say):
-            # what came before is used, below.
-            pdf, errors, wide = None, [(None, str(exc).rstrip("."))], []
+            # Claude's correction does not typeset at all (LaTeX did not finish with it, say), or
+            # the user stopped LaTeX on it: the best version before it is kept, and its LaTeX shown.
+            if best is not None:
+                run["body"], source = best[4], best[5]
+            else:
+                run["body"], source = previous[0], previous[1]
+            _write_solve_file(run, "tex", source)
+            _save_run(run)
+            if isinstance(exc, tex.Stopped):
+                raise
+            pdf = None
+            if best is None:                        # the version before it did not typeset either
+                errors, wide = previous[2], previous[3]
+                unfixed = "LaTeX could not typeset its correction: " + str(exc).split(". ")[0].rstrip(".")
             break
         errors, wide = tex.problems(log, first)
         wide = [(n, pt) for n, pt in wide if pt > too_wide]
@@ -1443,6 +1459,7 @@ def _typeset_and_write(run, client, since):
         what = f"LaTeX stopped at line {errors[0][0]}" if errors and errors[0][0] else \
             "LaTeX reported a problem" if errors else "Some lines are too wide for the page"
         run.update(step=f"{what}: Claude is correcting it", detail=f"Correction {attempt + 1} of 3")
+        previous = (run["body"], source, errors, wide)
         try:
             body, dollars = solver.fix(client, run["body"], errors, wide, size, sheet,
                                        _claude_progress(run, stopped, False), stopped)
@@ -1502,14 +1519,16 @@ def _typeset_and_write(run, client, since):
     run.update(report=report, stale=False)
 
 
-def _busy():
+def _busy(download=True):
     """Whether something is under way that ending the app would lose: a run,
-    or the LaTeX download."""
+    or (with ``download``) the LaTeX download."""
     with _solves_lock:
         if any(r["state"] == "working" for r in _solves.values()):
             return True
-    download = _latex.download
-    return bool(download and download["state"] == "running")
+    if not download:
+        return False
+    state = _latex.download
+    return bool(state and state["state"] == "running")
 
 
 _load_runs()
