@@ -53,6 +53,7 @@ BROUGHT = os.path.join(DATA, "brought-over.txt")  # the installer adds the profi
 CLAUDE_KEY = os.path.join(DATA, "claude.json")
 SOLUTIONS = os.path.join(DATA, "solutions")
 TEX = os.environ.get("HW_TEX") or tex.folder(HERE)
+ACCOUNT = tex.account_key()     # the Windows account this copy runs for (see /api/meta)
 
 # On Windows the registry can map these extensions to types browsers reject.
 mimetypes.add_type("text/css", ".css")
@@ -442,6 +443,10 @@ def quit_app():
     browsers do not let pages of other sites send the extra header."""
     if request.remote_addr not in ("127.0.0.1", "::1") or request.headers.get("X-Handwriting-App") != "quit":
         abort(403)
+    if _busy():
+        # Answers being made (paid for) or LaTeX being set up would be lost: the
+        # installer waits, and asks again (see close_running_app).
+        return jsonify(busy=True, error="The app is making answers or setting up LaTeX."), 409
 
     def stop():
         print("Asked to stop; stopping.", flush=True)
@@ -472,9 +477,11 @@ def template_png():
 
 @app.get("/api/meta")
 def meta():
+    # ``account``: every Windows account signed in at the same time shares 127.0.0.1, so a
+    # copy that is found there may be another account's (see _this_app and the installer).
     return jsonify(palette=list(PALETTE), inks=list(render.INKS),
                    papers=["white", "cream", "lined", "grid"], version=__version__,
-                   uptime=round(time.monotonic() - _started, 1))
+                   uptime=round(time.monotonic() - _started, 1), account=ACCOUNT)
 
 
 @app.get("/api/profiles")
@@ -1005,9 +1012,10 @@ def solver_key_remove():
 
 @app.post("/api/solver/latex")
 def solver_latex():
-    """Download LaTeX now, before it is needed."""
+    """Get LaTeX now, before it is needed ("Download LaTeX now"), or try again
+    once it did not run ("Try LaTeX again")."""
     if not _latex.describe()["ready"]:
-        _latex.fetch(wait=False)
+        _latex.fetch(wait=False, again=True)
     return jsonify(_solver_state())
 
 
@@ -1261,7 +1269,8 @@ def _prepare_latex():
     """While Claude works: try out the LaTeX there is, or start downloading one."""
     try:
         engine, _ = _latex.engine()
-        if engine is None and not _latex.describe()["downloading"] and not _latex.blocked():
+        if (engine is None and not _latex.describe()["downloading"] and not _latex.blocked()
+                and not _latex.unsupported):
             _latex.fetch(wait=False)
     except Exception:                                           # noqa: BLE001 - tried again when needed
         app.logger.exception("getting LaTeX ready failed")
@@ -1296,6 +1305,7 @@ def _solve_run(run, blocks):
     the body is already there), typeset, then written by hand."""
     opts = run["options"]
     stopped = run["stop"].is_set
+    since = time.monotonic()            # LaTeX is downloaded at most once in a run (see _wait_for_latex)
     client = None
     try:
         if blocks is not None:
@@ -1315,7 +1325,7 @@ def _solve_run(run, blocks):
             run["dollars"] += dollars
             run.update(body=body, warning=note, answers_note=note, cost_floor=bool(run.get("cost_floor") or partly))
             _save_run(run)
-        _typeset_and_write(run, client)
+        _typeset_and_write(run, client, since)
         run.update(state="done", step="Done", detail="")
     except (solver.Stopped, tex.Stopped) as exc:
         dollars = getattr(exc, "dollars", 0.0)
@@ -1364,25 +1374,24 @@ def _write_solve_file(run, kind, data):
         run["files"].append(kind)
 
 
-def _wait_for_latex(run):
-    """The LaTeX to typeset with: the one on the computer, or one downloaded now."""
+def _wait_for_latex(run, since):
+    """The LaTeX to typeset with: the one on the computer, or one downloaded
+    now; once at most in a run (begun at ``since``), so a download that fails
+    is not tried again and again (the page's button tries it again)."""
     stopped = run["stop"].is_set
     run.update(step="Getting LaTeX ready", detail="")
-    fetched = False
     while True:
         engine, _ = _latex.engine(stopped)
         if engine is not None:
             return engine
-        if _latex.blocked():                        # not downloaded again: it would not run either
-            raise tex.TexError(tex.NOT_RUNNING)
+        if _latex.blocked() or _latex.unsupported:  # not downloaded again: it would not run either
+            raise tex.TexError(_latex.problem())
         state = _latex.download
         if state is None or state["state"] != "running":
-            if fetched:
-                if state is not None and state["state"] == "failed":
-                    raise tex.TexError(state.get("error") or "LaTeX could not be downloaded.")
-                raise tex.TexError("LaTeX was downloaded but does not run on this computer.")
-            state = _latex.fetch(wait=False)        # the first try, or a new one after one that failed
-        fetched = True
+            if state is not None and state.get("began", -1) >= since:      # tried in this run already
+                raise tex.TexError(state.get("error") if state["state"] == "failed" and state.get("error")
+                                   else _latex.problem())
+            state = _latex.fetch(wait=False)        # the first try in this run
         while state["state"] == "running":
             if state.get("step") == "unpack":
                 run.update(step="Setting up LaTeX (only the first time)",
@@ -1397,13 +1406,13 @@ def _wait_for_latex(run):
             time.sleep(0.5)
 
 
-def _typeset_and_write(run, client):
+def _typeset_and_write(run, client, since):
     opts = run["options"]
     stopped = run["stop"].is_set
     size, sheet = opts["size"], opts["convert"]["page_size"]
     geometry, _ = solver.layout(size, sheet)
     too_wide = 0.8 * geometry["m"] * 72                         # points past the text that run off the sheet
-    engine = _wait_for_latex(run)
+    engine = _wait_for_latex(run, since)
     pdf = errors = wide = None
     best = None             # the try that typeset with the fewest problems: (problems, pdf, errors, wide, body, source)
     unfixed = None          # why Claude could not correct the LaTeX
@@ -1516,12 +1525,13 @@ def _listening(host, port):
 
 def _this_app(host, port):
     """What /api/meta says if the program answering on host:port is another
-    copy of this app; otherwise None."""
+    copy of this app, run by this Windows account; otherwise None.  (Copies
+    before 1.6 do not say whose they are.)"""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"http://{host}:{port}/api/meta", timeout=3) as res:
             info = json.load(res)
-        return info if "palette" in info else None
+        return info if "palette" in info and info.get("account", ACCOUNT) == ACCOUNT else None
     except Exception:
         return None
 

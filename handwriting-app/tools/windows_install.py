@@ -13,7 +13,6 @@ Only the Python standard library is used here: this runs before the app's
 own libraries exist.
 """
 import functools
-import hashlib
 import json
 import os
 import shutil
@@ -22,9 +21,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 SOURCE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, SOURCE)
+from hwlib import tex  # noqa: E402 - the standard library only, like this file
+
+ACCOUNT = tex.account_key()     # a copy of the app answering on 127.0.0.1 may be another account's
 NAME = "LaTeX to Handwriting"
 FOLDER = "HandwritingApp"
 PROGRAM = ["app.py", "handwriting_app.pyw", "requirements.txt", "README.md",
@@ -148,9 +152,11 @@ def running_port():
             return None                                         # nothing listens there
         try:
             with opener.open(f"http://127.0.0.1:{port}/api/meta", timeout=3) as res:
-                return "palette" in json.load(res)
+                info = json.load(res)
+            # Copies before 1.6 do not say whose they are.
+            return "palette" in info and info.get("account", ACCOUNT) == ACCOUNT
         except Exception:
-            return False                                        # another program has this port
+            return False                    # another program, or another account's copy of the app
 
     folders = [os.environ.get("HW_DATA"), os.path.join(install_dir(), "data"), os.path.join(SOURCE, "data")]
     for folder in filter(None, folders):
@@ -180,20 +186,37 @@ def running_port():
     return None
 
 
+def ask_to_quit(port):
+    """Ask the copy of the app on ``port`` to stop: "ok", "busy" (it is making
+    answers or setting up LaTeX, and stops only once that is done), or None."""
+    ask = urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", data=b"", method="POST",
+                                 headers={"X-Handwriting-App": "quit"})
+    try:
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(ask, timeout=3).close()
+        return "ok"
+    except urllib.error.HTTPError as err:
+        return "busy" if err.code == 409 else None
+    except Exception:
+        return None
+
+
 def close_running_app():
     """The program cannot be replaced or removed while it runs."""
     port = running_port()
     if port is None:
         return
     say("The app is open at the moment; closing it...")
-    for _ in range(3):                                          # ask it to stop (version 1.1 and later)
-        ask = urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", data=b"", method="POST",
-                                     headers={"X-Handwriting-App": "quit"})
-        try:
-            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(ask, timeout=3).close()
-        except Exception:
-            pass
-        time.sleep(2)
+    tries, waited = 0, 0
+    while tries < 3:                                            # ask it to stop (version 1.1 and later)
+        if ask_to_quit(port) == "busy" and waited < 3600:
+            if not waited:
+                say("It is making answers or setting up LaTeX just now, which closing it would lose.")
+                say("This goes on by itself as soon as that is finished (or press Stop in the app).")
+            time.sleep(5)
+            waited += 5
+        else:
+            tries += 1
+            time.sleep(2)
         port = running_port()
         if port is None:
             return
@@ -621,26 +644,15 @@ def install():
 def tex_elsewhere():
     """Where the app keeps the LaTeX it downloads when the app's own folder has
     spaces or letters outside ASCII in its path: a folder of this Windows
-    account's own in ProgramData (hwlib/tex.py, folder and account_key: keep
-    the two in step)."""
-    base = os.environ.get("ProgramData")
-    if not (base and WINDOWS):
-        return None
-    home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
-    key = hashlib.sha1(home.encode("utf-8", "surrogatepass")).hexdigest()[:10]
-    return os.path.join(base, "HandwritingApp", "tex-" + key)
+    account's own in ProgramData (see hwlib/tex.py, private_folder)."""
+    return tex.private_folder()
 
 
 def remove_tex_elsewhere():
-    """Remove that folder, and ProgramData's HandwritingApp folder once it is empty."""
+    """Remove that folder (what this account cannot remove is left)."""
     other = tex_elsewhere()
     if other and os.path.isdir(other):
         shutil.rmtree(other, ignore_errors=True)
-    if other:
-        try:
-            os.rmdir(os.path.dirname(other))         # only if no other account keeps its LaTeX there
-        except OSError:
-            pass
 
 
 def uninstall():

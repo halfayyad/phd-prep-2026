@@ -5,12 +5,15 @@ one that works.  Otherwise it downloads TinyTeX, a small TeX Live, once, into
 a folder of its own beside the app.
 """
 import errno
+import functools
 import glob
 import hashlib
 import http.client
 import os
+import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -31,9 +34,18 @@ NO_WINDOW = 0x08000000                       # CREATE_NO_WINDOW: no console flas
 MAX_OUTPUT = 100 * 2**20                     # bytes of log and PDF: more is a document that never ends
 CHECK_SECONDS = 600                          # MiKTeX may first install what CHECK needs, or build a format
 BLOCKED = "tinytex-does-not-run.txt"         # in the folder: the TinyTeX there did not run on this computer
-NOT_RUNNING = ("The LaTeX the app downloaded does not run on this computer: a security program may be "
-               "stopping it. Install MiKTeX (miktex.org), which the app then uses, or press "
-               "“Try LaTeX again” under step 4.")
+TINYTEX_FAILS = ("The LaTeX the app downloaded does not run on this computer{}: a security program may be "
+                 "stopping it, or may have removed some of its files.")
+TRY_AGAIN = (" Install MiKTeX (miktex.org), which the app then uses, or press “Try LaTeX again” under step 4 "
+             "once the security program allows it.")
+NOT_RUNNING = TINYTEX_FAILS.format("") + TRY_AGAIN
+FOREIGN = ("The folder the app keeps its LaTeX in, {}, was not made by this Windows account, so the app does "
+           "not use it: another account could have put programs in it. Delete that folder (or ask an "
+           "administrator to), or install MiKTeX (miktex.org), which the app then uses.")
+UNCHECKED = ("The app could not check who made the folder it keeps its LaTeX in, {} ({}), so it does not "
+             "use it. Install MiKTeX (miktex.org), which the app then uses.")
+PRIVATE = "HandwritingApp-"                  # + account_key(): the app's folder in ProgramData (private_folder)
+PRIVATE_SDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"     # SYSTEM, administrators, its owner
 SAVE_FAILED = "The LaTeX download could not be saved on this computer"
 
 # What a document needs to be typeset: checked once for each LaTeX found.
@@ -58,22 +70,162 @@ class Stopped(Exception):
 def folder(app_dir):
     """Where the app keeps the TinyTeX it downloads: beside the app, unless that
     path has spaces or letters outside ASCII (a Windows user name can), which
-    TeX Live on Windows does not cope with; then in ProgramData, as TinyTeX's
-    own installer does, in a folder of this Windows account's own: what one
-    account unpacks there, the others may not be allowed to read or replace.
-    (tools/windows_install.py removes it: keep the two in step.)"""
+    TeX Live on Windows does not cope with; then in a folder of this Windows
+    account's own in ProgramData (see private_folder), as TinyTeX's own
+    installer uses ProgramData."""
     beside = os.path.join(app_dir, "tex")
     if WINDOWS and not _plain(beside):
-        base = os.environ.get("ProgramData")
-        if base and _plain(base):
-            return os.path.join(base, "HandwritingApp", "tex-" + account_key())
+        return private_folder() or beside
     return beside
+
+
+def private_folder():
+    """The app's folder in ProgramData for this Windows account, or None.  Every
+    account may make folders in ProgramData, and by default write in those of
+    the others, so the app makes this one so that only this account (and
+    SYSTEM and the administrators) can see or change what is in it, and uses
+    it only if this account made it (owned_by_me).  tools/windows_install.py
+    removes it."""
+    base = os.environ.get("ProgramData")
+    if WINDOWS and base and _plain(base):
+        return os.path.join(base, PRIVATE + account_key())
+    return None
 
 
 def account_key():
     """A short ASCII name for the account the app runs as: from its home folder."""
     home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
     return hashlib.sha1(home.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+
+
+@functools.lru_cache(maxsize=None)
+def unsupported():
+    """Why the TinyTeX the app downloads cannot run on this computer, or None.
+    It is made for 64-bit Intel and AMD processors; Windows 11 on ARM runs such
+    programs too, Windows 10 on ARM does not."""
+    machine = platform.machine().lower()
+    if WINDOWS:
+        if machine in ("x86", "i386", "i686"):
+            return ("The LaTeX the app downloads (TinyTeX) needs 64-bit Windows, and this computer has 32-bit "
+                    "Windows. If a LaTeX that runs on it is installed, the app uses that.")
+        if machine == "arm64":
+            try:
+                build = sys.getwindowsversion().platform_version[2]
+            except (AttributeError, IndexError):
+                build = sys.getwindowsversion().build
+            if build < 22000:
+                return ("The LaTeX the app downloads (TinyTeX) does not run on Windows 10 on an ARM processor "
+                        "(it does on Windows 11). If a LaTeX that runs on this computer is installed, the app "
+                        "uses that.")
+    elif sys.platform.startswith("linux") and machine not in ("x86_64", "amd64"):
+        return ("The LaTeX the app downloads (TinyTeX) runs only on 64-bit Intel and AMD processors. "
+                "Install TeX Live, which the app then uses.")
+    return None
+
+
+def owned_by_me(path):
+    """Whether ``path`` is a folder (not a link to one) that this account owns
+    and that no other account can change.  On Windows: its owner is this
+    account, and so it was made by this account, with the access it was given
+    then (see _make_private_folder); only its owner and the administrators may
+    change that.  Elsewhere: no one else may write in it either."""
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        return False                                    # FILE_ATTRIBUTE_REPARSE_POINT: a link elsewhere
+    if not WINDOWS:
+        return info.st_uid == os.getuid() and not info.st_mode & 0o022
+    return _windows_owner_is_me(path)
+
+
+def _windows_owner_is_me(path):
+    import ctypes
+    from ctypes import wintypes
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_security = advapi.GetNamedSecurityInfoW
+    get_security.argtypes = [wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+                             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    get_security.restype = wintypes.DWORD
+    open_token = advapi.OpenProcessToken
+    open_token.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    open_token.restype = wintypes.BOOL
+    token_info = advapi.GetTokenInformation
+    token_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                           ctypes.POINTER(wintypes.DWORD)]
+    token_info.restype = wintypes.BOOL
+    advapi.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    advapi.EqualSid.restype = wintypes.BOOL
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+
+    owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+    # SE_FILE_OBJECT (1), OWNER_SECURITY_INFORMATION (1)
+    error = get_security(path, 1, 1, ctypes.byref(owner), None, None, None, ctypes.byref(descriptor))
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        token = wintypes.HANDLE()
+        if not open_token(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):        # TOKEN_QUERY
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            for kind in (1, 4):         # TokenUser; TokenOwner, the owner of what this program makes
+                size = wintypes.DWORD()
+                token_info(token, kind, None, 0, ctypes.byref(size))
+                buffer = ctypes.create_string_buffer(size.value)
+                if not token_info(token, kind, buffer, size, ctypes.byref(size)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                sid = ctypes.c_void_p.from_buffer(buffer).value        # TOKEN_USER and TOKEN_OWNER begin with it
+                if advapi.EqualSid(owner, sid):
+                    return True
+            return False
+        finally:
+            kernel.CloseHandle(token)
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+def _make_private_folder(path):
+    """Make the folder ``path`` so that only this account (and, on Windows,
+    SYSTEM and the administrators) may see or change what is in it, whatever
+    the folder it is in lets others do: what os.mkdir(path, 0o700) does on
+    Windows from Python 3.12.4 on.  Raises FileExistsError if it exists."""
+    if not WINDOWS or sys.version_info >= (3, 12, 4):
+        os.mkdir(path, 0o700)
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
+                    ("bInheritHandle", wintypes.BOOL)]
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    to_descriptor = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    to_descriptor.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+                              ctypes.POINTER(wintypes.ULONG)]
+    to_descriptor.restype = wintypes.BOOL
+    create = kernel.CreateDirectoryW
+    create.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes)]
+    create.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    descriptor = ctypes.c_void_p()
+    if not to_descriptor(PRIVATE_SDDL, 1, ctypes.byref(descriptor), None):           # SDDL_REVISION_1
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor.value, False)
+        if not create(path, ctypes.byref(attributes)):
+            error = ctypes.get_last_error()
+            if error == 183:                                                         # ERROR_ALREADY_EXISTS
+                raise FileExistsError(errno.EEXIST, "The folder exists already", path)
+            raise ctypes.WinError(error)
+    finally:
+        kernel.LocalFree(descriptor)
 
 
 def _plain(path):
@@ -243,12 +395,23 @@ def problems(log, first_line=1, limit=5):
 class Latex:
     """The LaTeX the app uses, and getting TinyTeX when there is none."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, private=None):
         self.folder = folder                  # where TinyTeX goes
+        # A folder in ProgramData (see private_folder) is used only if this account made it.
+        place = private_folder()
+        self.private = (bool(place) and os.path.normcase(folder) == os.path.normcase(place)
+                        if private is None else private)
+        self._trust = False                   # the folder was found to be this account's own
+        self._trust_error = None              # why that could not be checked
         self._lock = threading.Lock()
         self._check_lock = threading.Lock()   # one LaTeX tried out at a time
         self._checked = {}                    # engine path -> works
-        self.download = None                  # {"state", "done", "total", "error"} while/after fetching
+        self._why = {}                        # engine path -> why it did not
+        self.download = None                  # {"state", "done", "total", "error", "began"} while/after fetching
+
+    @property
+    def unsupported(self):
+        return unsupported()
 
     def check(self, engine, stopped=None):
         """Whether ``engine`` typesets the packages the answers use.  Raises
@@ -261,13 +424,41 @@ class Latex:
         try:
             if engine not in self._checked:
                 try:
-                    pdf, _ = run_latex(engine, CHECK, timeout=CHECK_SECONDS, stopped=stopped)
-                except TexError:
-                    pdf = None
+                    pdf, log = run_latex(engine, CHECK, timeout=CHECK_SECONDS, stopped=stopped)
+                    why = None if pdf else ((problems(log)[0] or [(None, "it made no PDF")])[0][1])
+                except TexError as exc:
+                    pdf, why = None, str(exc).rstrip(".")
+                self._why[engine] = why[:200] if why else None
                 self._checked[engine] = pdf is not None
             return self._checked[engine]
         finally:
             self._check_lock.release()
+
+    def _forget(self, *engines):
+        """Have ``engines`` (all of them, with none) tried out again when next needed."""
+        for engine in engines or list(self._checked):
+            self._checked.pop(engine, None)
+            self._why.pop(engine, None)
+
+    def _trusted(self):
+        """Whether what is in the folder can only have been put there by this
+        account: always, but for a folder in ProgramData (see private_folder)."""
+        if not self.private or self._trust:
+            return True
+        try:
+            self._trust = owned_by_me(self.folder)
+            self._trust_error = None
+        except FileNotFoundError:
+            return False
+        except Exception as exc:                                # noqa: BLE001 - told to the user (_problem)
+            self._trust_error = str(exc) or type(exc).__name__
+            return False
+        return self._trust
+
+    def _own(self):
+        """pdflatex of the TinyTeX the app downloaded, if there is one it can trust."""
+        path = own_engine(self.folder)
+        return path if path and self._trusted() else None
 
     def blocked(self):
         """Whether the TinyTeX the app downloaded was found not to run on this
@@ -275,9 +466,25 @@ class Latex:
         itself (every run would fetch it anew), only when the user asks."""
         return os.path.isfile(os.path.join(self.folder, BLOCKED))
 
+    def _blocked_reason(self):
+        try:
+            with open(os.path.join(self.folder, BLOCKED), encoding="utf-8", errors="replace") as f:
+                return f.readline().strip()[:200]
+        except OSError:
+            return ""
+
+    def _block(self, reason):
+        """Mark the TinyTeX in the folder as not running here; the TexError to raise."""
+        try:
+            with open(os.path.join(self.folder, BLOCKED), "w", encoding="utf-8") as f:
+                f.write((reason or "") + "\n")
+        except OSError:
+            pass
+        return TexError(self.problem())
+
     def engine(self, stopped=None):
         """(pdflatex path, "own" or "system"), or (None, None) when there is none."""
-        own = own_engine(self.folder)
+        own = self._own()
         if own and not self.blocked() and self.check(own, stopped):
             return own, "own"
         for path in system_engines():
@@ -286,35 +493,69 @@ class Latex:
         return None, None
 
     def describe(self):
-        """For the page: whether there is a LaTeX, and which.  Only looks: a
-        LaTeX found is tried out when it is first needed."""
+        """For the page: whether there is a LaTeX, and which; if not, why not.
+        Only looks: a LaTeX found is tried out when it is first needed."""
         blocked = self.blocked()
-        path, kind = own_engine(self.folder), "own"
+        path, kind = self._own(), "own"
         if not path or blocked or self._checked.get(path) is False:
             found = [p for p in system_engines() if self._checked.get(p) is not False]
             path, kind = (found[0], "system") if found else (None, None)
-        info = {"ready": bool(path) and self._checked.get(path) is not False, "kind": kind,
-                "blocked": blocked and not path, "download_mb": DOWNLOAD_MB,
-                "downloading": bool(self.download and self.download["state"] == "running")}
+        downloading = bool(self.download and self.download["state"] == "running")
+        info = {"ready": bool(path), "kind": kind, "blocked": blocked and not path,
+                "unsupported": bool(self.unsupported) and not path,
+                "download_mb": DOWNLOAD_MB, "downloading": downloading}
         if path:
-            info["name"] = "the app's own TinyTeX" if kind == "own" else (
-                "MiKTeX" if "miktex" in path.lower() else "TeX Live" if "texlive" in path.lower()
-                else "TinyTeX" if "tinytex" in path.lower() else "LaTeX")
+            info["name"] = "the app's own TinyTeX" if kind == "own" else _name(path)
+        elif not downloading:
+            info["problem"], info["retry"] = self._problem()
         if self.download:
-            info["download"] = dict(self.download)
+            info["download"] = {k: v for k, v in self.download.items() if k != "began"}
         return info
 
-    def fetch(self, wait=True):
-        """Download and unpack TinyTeX, unless a download is under way: then,
-        with ``wait``, wait for it.  Raises TexError when it fails."""
+    def problem(self):
+        """Why there is no LaTeX to typeset with: for a run that needs one."""
+        return self._problem()[0]
+
+    def _problem(self):
+        """Why there is no LaTeX to typeset with, and whether the button under
+        step 4 reads "Try LaTeX again" (else "Download LaTeX now")."""
+        bad = next((p for p in system_engines() if self._checked.get(p) is False), None)
+        other = (f"{_name(bad)} on this computer did not typeset a test page "
+                 f"({self._why.get(bad) or 'it gave no reason'})") if bad else None
+        if self.private and os.path.lexists(self.folder) and not self._trusted():
+            text = (UNCHECKED.format(self.folder, self._trust_error) if self._trust_error
+                    else FOREIGN.format(self.folder))
+            return text + (f" {other}." if other else ""), True
+        if self.blocked():
+            reason = self._blocked_reason()
+            fails = TINYTEX_FAILS.format(f" ({reason})" if reason else "")
+            if other:
+                return (f"{fails} {other} either. Press “Try LaTeX again” under step 4 once the security "
+                        "program allows the app's LaTeX, or once the other one works."), True
+            return fails + TRY_AGAIN, True
+        if self.unsupported:
+            return self.unsupported + (f" {other}." if other else ""), True
+        state = self.download
+        failed = f"{state['error']} " if state and state["state"] == "failed" and state.get("error") else ""
+        if other:
+            return (f"{failed}{other}, so the app downloads a LaTeX of its own ({DOWNLOAD_MB} MB, only once) "
+                    "the first time it is needed."), False
+        return (f"{failed or 'Not on this computer yet. '}The app downloads it ({DOWNLOAD_MB} MB, only once) "
+                "the first time it is needed."), False
+
+    def fetch(self, wait=True, again=False):
+        """Get TinyTeX: download and unpack it, then try it out; unless that is
+        under way: then, with ``wait``, wait for it.  ``again``: the user asked
+        for it (see _fetch).  Raises TexError when it fails."""
         with self._lock:
             mine = not (self.download and self.download["state"] == "running")
             if mine:
-                _remove(os.path.join(self.folder, BLOCKED))      # asked for: a TinyTeX that did not run is tried again
+                if again:
+                    _remove(os.path.join(self.folder, BLOCKED))  # a TinyTeX that did not run is tried again
                 self.download = {"state": "running", "done": 0, "total": DOWNLOAD_MB * 2**20,
-                                 "step": "download"}
+                                 "step": "check" if again else "download", "began": time.monotonic()}
                 state = self.download
-                worker = threading.Thread(target=self._fetch, args=(state,), daemon=True)
+                worker = threading.Thread(target=self._fetch, args=(state, again), daemon=True)
                 worker.start()
             state = self.download
         if wait:
@@ -324,29 +565,63 @@ class Latex:
                 raise TexError(state.get("error") or "LaTeX could not be downloaded.")
         return state
 
-    def _fetch(self, state):
+    def _fetch(self, state, again):
+        """Asked for by the user (``again``): every LaTeX on the computer is tried
+        again, since one may have been installed, mended or allowed since, and if
+        none runs, TinyTeX is downloaded anew (a security program may have removed
+        some of its files).  Otherwise (a run needs LaTeX, and there is none that
+        runs): TinyTeX is downloaded, unless it is there already; then it is
+        tried out.  A TinyTeX that does not run is marked (see blocked)."""
         try:
-            os.makedirs(self.folder, exist_ok=True)
-            engine = own_engine(self.folder)
-            if engine is None:
-                self._get_tinytex(state)
-                engine = own_engine(self.folder)
-            # Tried out before it is used. A TinyTeX that does not run is kept (a new download
-            # would not run either), and is tried again only when the user asks.
+            self._make_folder()
+            if again:
+                self._forget()
+                if self.engine()[0] is not None:
+                    state["state"] = "done"
+                    return
+            else:
+                own = self._own()
+                if own is not None:                   # did not run just now (see engine): once more
+                    state.update(step="check", done=0, total=1)
+                    self._forget(own)
+                    if not self.check(own):
+                        raise self._block(self._why.get(own))
+                    state["state"] = "done"
+                    return
+            if self.unsupported:
+                raise TexError(self.unsupported)
+            state.update(step="download", done=0, total=DOWNLOAD_MB * 2**20)
+            self._get_tinytex(state)
+            own = self._own()
             state.update(step="check", done=0, total=1)
-            self._checked.pop(engine, None)
-            if not self.check(engine):
-                try:
-                    with open(os.path.join(self.folder, BLOCKED), "w", encoding="utf-8") as f:
-                        f.write(engine + "\n")
-                except OSError:
-                    pass
-                raise TexError(NOT_RUNNING)
+            if own is None:                           # unpacked, and gone: removed by a security program
+                raise self._block(f"its program {_exe('pdflatex')} is missing")
+            self._forget(own)
+            if not self.check(own):
+                raise self._block(self._why.get(own))
             state["state"] = "done"
         except TexError as exc:
             state.update(state="failed", error=str(exc))
         except Exception as exc:                                         # noqa: BLE001 - told to the user
             state.update(state="failed", error=f"LaTeX could not be set up: {exc}")
+
+    def _make_folder(self):
+        """Make the folder TinyTeX goes into, if need be.  Raises TexError when it
+        is a folder in ProgramData that this account did not make."""
+        if not self.private:
+            os.makedirs(self.folder, exist_ok=True)
+            return
+        if not os.path.lexists(self.folder):
+            try:
+                _make_private_folder(self.folder)
+            except FileExistsError:
+                pass                                  # made a moment ago: by whom is checked below
+            except Exception as exc:                  # noqa: BLE001 - told to the user
+                raise TexError(f"LaTeX could not be set up: the app could not make a folder of its own for it, "
+                               f"{self.folder} ({exc}). Install MiKTeX (miktex.org), which the app then "
+                               "uses.") from None
+        if not self._trusted():
+            raise TexError(self._problem()[0])
 
     def _get_tinytex(self, state):
         """Download TinyTeX (or use the archive kept from before) and unpack it into the folder."""
@@ -372,8 +647,6 @@ class Latex:
         finally:
             shutil.rmtree(work, ignore_errors=True)
         _remove(archive)
-        if own_engine(self.folder) is None:
-            raise TexError("The LaTeX download holds no LaTeX for this computer.")
 
     def _get_archive(self, state):
         """The TinyTeX archive: one downloaded whole before, or a new download."""
@@ -421,6 +694,13 @@ class Latex:
             raise TexError(f"LaTeX could not be downloaded ({last}).")
         finally:
             _remove(part)
+
+
+def _name(path):
+    """What to call the LaTeX of ``path`` on the page."""
+    low = path.lower()
+    return ("MiKTeX" if "miktex" in low else "TeX Live" if "texlive" in low
+            else "TinyTeX" if "tinytex" in low else "LaTeX")
 
 
 def _remove(path):

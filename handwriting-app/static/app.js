@@ -749,16 +749,12 @@ async function loadSolver() {
          : `LaTeX: downloading it (${MB(d.done)} of ${MB(d.total)} MB)…`;
   } else if (L.ready) {
     text = `LaTeX: ${L.name === "LaTeX" ? "found on this computer" : L.name}, for typesetting the answers.`;
-  } else if (L.blocked) {
-    text = "LaTeX: the LaTeX the app downloaded does not run on this computer: a security program may be " +
-      "stopping it. Install MiKTeX (miktex.org), which the app then uses, or press “Try LaTeX again”.";
   } else {
-    text = (d && d.state === "failed" ? `LaTeX: ${d.error} ` : "LaTeX: not on this computer yet. ") +
-      `The app downloads it (${L.download_mb} MB, only once) the first time it is needed.`;
+    text = `LaTeX: ${L.problem}`;           // why there is none, and what to do (hwlib/tex.py, _problem)
   }
   $("latex-status").textContent = text;
   $("latex-get").hidden = L.ready || L.downloading;
-  $("latex-get").textContent = L.blocked ? "Try LaTeX again" : "Download LaTeX now";
+  $("latex-get").textContent = L.retry ? "Try LaTeX again" : "Download LaTeX now";
   // While a run is at work that is not the one shown, the list is looked at again
   // until it ends: Solve waits for it, and its label says how it ended.
   runningId = s.running || null;
