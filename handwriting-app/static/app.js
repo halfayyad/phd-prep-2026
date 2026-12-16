@@ -627,12 +627,7 @@ $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
     }
     text += " " + sizeReport(report);
     const off = report.off_page || [];
-    if (off.length) {
-      const pages = off.length === 1 ? `page ${off[0]}`
-        : `pages ${off.slice(0, -1).join(", ")} and ${off[off.length - 1]}`;
-      text += ` On ${pages}, part of a line runs past the edge of the paper and is cut off: ` +
-              "in your LaTeX, break long equations over several lines, or choose a smaller writing size.";
-    }
+    text += offPageReport(report);
     if (!report.handwritten) {
       text = "No text was found in this PDF, so nothing was changed. " +
              "Scanned documents and PDFs whose text is stored as pictures cannot be converted.";
@@ -640,6 +635,36 @@ $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
     status(out, text, !report.handwritten || off.length > 0);
   } catch (err) { status(out, err.message, true); }
 });
+
+/** A sentence naming the pages where text runs past the edge of the paper (see
+ *  render.convert_pdf), and what to do: past a side, a line too wide; past the top
+ *  or bottom, a heading or a figure too tall for the page; a header or the page number
+ *  outside the page. The first 50 pages are named. */
+function offPageReport(report) {
+  const off = report.off_page || [];
+  if (!off.length) return "";
+  const named = off.map(String).concat(report.off_page_more ? [`${report.off_page_more} more`] : []);
+  const pages = named.length === 1 ? `page ${named[0]}`
+    : `pages ${named.slice(0, -1).join(", ")} and ${named[named.length - 1]}`;
+  const side = report.off_page_side ? report.off_page_side.length > 0 : true;    // reports before 1.6
+  const end = (report.off_page_end || []).length > 0, edge = (report.off_page_furniture || []).length > 0;
+  if (side && !end && !edge) {
+    return ` On ${pages}, part of a line runs past the side of the paper and is cut off: in your LaTeX, ` +
+           "break long equations over several lines, or choose a smaller writing size.";
+  }
+  if (end && !side && !edge) {
+    return ` On ${pages}, text runs past the top or bottom of the paper and is cut off: a heading ` +
+           "(a chapter's, say) or a figure is too tall for the page. Choose a smaller writing size.";
+  }
+  if (edge && !side && !end) {
+    return ` On ${pages}, the page number or a header lies past the edge of the paper and is cut off: ` +
+           "use the lines under “Writing size” in your LaTeX, which keep them on the page.";
+  }
+  return ` On ${pages}, part of the text runs past the edge of the paper and is cut off.` +
+    (side ? " Break long equations over several lines in your LaTeX, or choose a smaller writing size." : "") +
+    (end ? " A heading or a figure may be too tall for the page." : "") +
+    (edge ? " The page number or a header is outside the page: the lines under “Writing size” keep them on it." : "");
+}
 
 /* ---------- writing size ---------- */
 const SHEET_INCHES = { letter: [8.5, 11], a4: [8.27, 11.69] };
@@ -653,19 +678,28 @@ function sizeSnippet() {
   const k = target / base;
   const inches = (v) => `${(v / k).toFixed(3)}in`;
   // The header and the page number go as far from the text as LaTeX puts them, or nearer
-  // where the small page's margin is narrower. They get room for a line of text (as fancyhdr
-  // needs), and where that does not fit in the margin they go inside it, so they stay on the page.
+  // where the small page's margin is narrower, but a quarter of an inch at least from the edge
+  // of the sheet (printers leave about 0.17in unprinted). They get room for a line of text (as
+  // fancyhdr needs), and where that does not fit in the margin they go inside it.
+  // hwlib/solve.py, page_furniture, does the same: keep the two in step.
   const marginPt = (margin * 72) / k;
   const room = 1.25 * base + 1;
-  const headsep = Math.min(25, 0.4 * marginPt), footskip = Math.max(room, Math.min(30, 0.6 * marginPt));
-  const inside = (room + headsep > marginPt ? ", includehead" : "") +
-                 (footskip + 0.3 * base > marginPt ? ", includefoot" : "");
+  const edge = 18 / k;
+  let headsep = Math.min(25, 0.4 * marginPt);
+  let footskip = Math.max(room, Math.min(30, 0.6 * marginPt));
+  let inside = "";
+  if (marginPt - edge - room >= 0.4 * base) headsep = Math.min(headsep, marginPt - edge - room);
+  else inside += ", includehead";
+  if (marginPt - edge - 0.3 * base >= room) footskip = Math.min(footskip, marginPt - edge - 0.3 * base);
+  else inside += ", includefoot";
   $("size-snippet").textContent =
     `% Written at ${target}pt: LaTeX lays the text out on a small page, and\n` +
     `% LaTeX to Handwriting writes that page on a full ${$("size-sheet").selectedOptions[0].text} sheet.\n` +
     "\\usepackage{geometry}\n" +
     `\\geometry{paperwidth=${inches(w)}, paperheight=${inches(h)}, margin=${inches(margin)}${inside},\n` +
-    `          headheight=${room.toFixed(2)}pt, headsep=${headsep.toFixed(2)}pt, footskip=${footskip.toFixed(2)}pt}`;
+    `          headheight=${room.toFixed(2)}pt, headsep=${headsep.toFixed(2)}pt, footskip=${footskip.toFixed(2)}pt}\n` +
+    "\\setlength{\\emergencystretch}{3em}  % so that ordinary lines fit the narrow page\n" +
+    "\\AtBeginDocument{\\ifdefined\\headwidth\\setlength{\\headwidth}{\\textwidth}\\fi}  % fancyhdr: headers as wide as the text";
   const words = Math.max(1, Math.round((w - 2 * margin) * 72 / k / (0.5 * base) / 6));
   $("size-note").textContent = k < 1.2
     ? "That is about the size of your text already: the app writes it as it is."

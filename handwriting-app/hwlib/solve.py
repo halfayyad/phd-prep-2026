@@ -30,6 +30,8 @@ BASE_PT = 10.95                        # the answers are typeset in 11pt LaTeX..
 SHEETS = {"letter": (8.5, 11.0), "a4": (8.27, 11.69)}
 MARGIN_IN = 1.0                        # ...with these margins on the full sheet
 HEADSEP_PT, FOOTSKIP_PT = 25.0, 30.0   # LaTeX's own, between the text and the header or page number
+EDGE_IN = 0.25                         # on the sheet, the least room between its edge and a header or page
+                                       # number: printers leave about 0.17in unprinted
 
 MACROS = r"""\providecommand{\R}{\mathbb{R}}
 \providecommand{\N}{\mathbb{N}}
@@ -61,7 +63,7 @@ UNICODE = {"≤": r"\le", "≥": r"\ge", "≠": r"\ne", "≈": r"\approx", "≡"
            "Φ": r"\Phi", "Ψ": r"\Psi", "Ω": r"\Omega"}
 
 PREAMBLE = r"""\documentclass[11pt]{article}
-\usepackage[paperwidth=%(w).3fin,paperheight=%(h).3fin,margin=%(m).3fin,headsep=%(headsep).2fpt,footskip=%(footskip).2fpt]{geometry}
+\usepackage[paperwidth=%(w).3fin,paperheight=%(h).3fin,margin=%(m).3fin,headheight=%(headheight).2fpt,headsep=%(headsep).2fpt,footskip=%(footskip).2fpt%(include)s]{geometry}
 \usepackage{amsmath,amssymb,amsthm,bm}
 \setlength{\parindent}{0pt}
 \setlength{\parskip}{0.5\baselineskip}
@@ -131,12 +133,32 @@ class Stopped(Exception):
         self.body = self.note = None
 
 
-def page_furniture(margin_in):
-    """Where the header and the page number go on a small page with
-    ``margin_in`` margins: as far from the text as LaTeX puts them, or less
-    where the margin is narrower, so that they stay on the page."""
-    margin_pt = margin_in * 72
-    return {"headsep": min(HEADSEP_PT, 0.4 * margin_pt), "footskip": min(FOOTSKIP_PT, 0.6 * margin_pt)}
+def page_furniture(margin_pt, base, k, header=True):
+    """Where the header and the page number go on a small page with margins
+    of ``margin_pt`` points, for text of ``base`` points written ``k`` times
+    larger: as far from the text as LaTeX puts them, or nearer where the
+    margin is narrow, so that they stay at least EDGE_IN from the edge of the
+    sheet; where that leaves too little room, inside the margin (geometry's
+    includehead, includefoot).  The header gets room for a line of text, as
+    fancyhdr needs, and the page number at least a line below the text.
+    Without a ``header`` (the answers have none), no room is kept for one.
+    sizeSnippet in static/app.js does the same: keep the two in step."""
+    room = 1.25 * base + 1
+    edge = EDGE_IN * 72 / k
+    include = ""
+    headsep = min(HEADSEP_PT, 0.4 * margin_pt)
+    head_fits = margin_pt - edge - room             # the most headsep can be, the header staying in the margin
+    if head_fits >= 0.4 * base:
+        headsep = min(headsep, head_fits)
+    elif header:
+        include += ",includehead"
+    footskip = max(room, min(FOOTSKIP_PT, 0.6 * margin_pt))
+    foot_fits = margin_pt - edge - 0.3 * base       # the most footskip can be (0.3 for the figures' depth)
+    if foot_fits >= room:
+        footskip = min(footskip, foot_fits)
+    else:
+        include += ",includefoot"
+    return {"headheight": room, "headsep": headsep, "footskip": footskip, "include": include}
 
 
 def layout(size_pt, sheet):
@@ -145,7 +167,7 @@ def layout(size_pt, sheet):
     k = size_pt / BASE_PT
     w, h = SHEETS.get(sheet, SHEETS["letter"])
     chars = int((w - 2 * MARGIN_IN) * 72 / k / (0.5 * BASE_PT))
-    return dict({"w": w / k, "h": h / k, "m": MARGIN_IN / k}, **page_furniture(MARGIN_IN / k)), chars
+    return dict({"w": w / k, "h": h / k, "m": MARGIN_IN / k}, **page_furniture(MARGIN_IN * 72 / k, BASE_PT, k, header=False)), chars
 
 
 # Claude's LaTeX goes through clean_body before it is typeset.  Besides tidying

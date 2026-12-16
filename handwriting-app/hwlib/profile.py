@@ -196,7 +196,9 @@ class Profile:
         """The factor that brings the samples of ``char`` to within
         SIZE_SPREAD of the usual height of its kind in this profile (see
         SIZE_KINDS): 1.0 for most characters, for characters of no kind, and
-        for kinds the profile has fewer than four characters of."""
+        for kinds the profile has fewer than four characters of.  Heights
+        are measured above the baseline: a P or a Y that the writer takes
+        below the line is not made smaller for it."""
         if not hasattr(self, "_kind_scale"):
             scale = {}
             for kind in SIZE_KINDS:
@@ -204,7 +206,7 @@ class Profile:
                 for c in kind:
                     found = self._own(c)
                     if found:
-                        heights[c] = float(np.median([g["asc"] + g["desc"] for g in found]))
+                        heights[c] = float(np.median([g["asc"] for g in found]))
                 heights = {c: h for c, h in heights.items() if h > 0}
                 if len(heights) < 4:
                     continue

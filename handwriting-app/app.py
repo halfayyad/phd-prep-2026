@@ -1179,7 +1179,7 @@ def solve_start():
     except solver.SolveError as exc:
         abort(400, str(exc))
     title = ", ".join(os.path.basename(name) for name, _ in files) or " ".join(typed.split())
-    if not _solving.acquire(blocking=False):
+    if not _solving.acquire(timeout=3):          # a run that has just ended lets go of it a moment later
         abort(409, "Claude is already working on questions. Wait for that run to finish, or stop it.")
     run = None
     try:
@@ -1231,7 +1231,7 @@ def solve_typeset(run_id):
     if not options:
         abort(400, "Choose the options again and retry.")
     _profile_with_writing(options["profile"])
-    if not _solving.acquire(blocking=False):
+    if not _solving.acquire(timeout=3):          # a run that has just ended lets go of it a moment later
         abort(409, "Claude is already working on questions. Wait for that run to finish.")
     begun = False
     try:

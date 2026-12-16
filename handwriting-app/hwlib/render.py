@@ -717,20 +717,51 @@ def body_size(doc, pages=6):
 
 
 def _off_page(page):
-    """How many words run past the edge of the page.  They are cut off on the
-    sheet too: in LaTeX, a line too wide for the page (often a long equation
-    written larger than it was planned for) sticks out into the margin and,
-    when the margin is narrow, beyond it."""
+    """Where words run past the edge of the page, as counts: (in the text,
+    past a side; in the text, past the top or bottom; in a header or footer
+    line, such as the page number).  They are cut off on the sheet too.  In
+    LaTeX a line too wide for the page (often a long equation, written larger
+    than it was planned for) sticks out into the margin and, when the margin
+    is narrow, beyond it; a heading or a figure too tall for a small page
+    runs past its bottom; and a page number put farther below the text than a
+    small page's margin is (LaTeX's own footskip) lies below the page.  Text
+    the PDF itself clips away (the part of a picture trimmed off with
+    \\includegraphics[clip]) is not counted: it is not shown anyway."""
     if page.rotation:
-        return 0
+        return 0, 0, 0
     r = page.rect
-    flags = pymupdf.TEXTFLAGS_WORDS & ~pymupdf.TEXT_MEDIABOX_CLIP     # words wholly outside too
-    n = 0
-    for w in page.get_text("words", clip=pymupdf.INFINITE_RECT(), flags=flags):
+    # TEXTFLAGS_WORDS holds TEXT_CLIP (TEXT_MEDIABOX_CLIP before PyMuPDF 1.26): text the
+    # PDF clips is left out; the infinite rectangle keeps the words outside the page.
+    words = page.get_text("words", clip=pymupdf.INFINITE_RECT(), flags=pymupdf.TEXTFLAGS_WORDS)
+    lines = {}                                      # (block, line) -> its top and bottom
+    for w in words:
+        top, bottom = lines.get((w[5], w[6]), (w[1], w[3]))
+        lines[(w[5], w[6])] = (min(top, w[1]), max(bottom, w[3]))
+    rows = []                                       # lines side by side: [top, bottom, their keys]
+    for key, (top, bottom) in sorted(lines.items(), key=lambda kv: kv[1][0]):
+        if rows and top < rows[-1][1]:
+            rows[-1][1] = max(rows[-1][1], bottom)
+            rows[-1][2].add(key)
+        else:
+            rows.append([top, bottom, {key}])
+    # A header or a footer: the row highest or lowest on the page, apart from the next one
+    # by more than its own height.
+    furniture = set()
+    if len(rows) > 1:
+        if rows[1][0] - rows[0][1] > rows[0][1] - rows[0][0]:
+            furniture |= rows[0][2]
+        if rows[-1][0] - rows[-2][1] > rows[-1][1] - rows[-1][0]:
+            furniture |= rows[-1][2]
+    side = end = edge = 0
+    for w in words:
         across = w[2] > r.x1 + 1 or w[0] < r.x0 - 1
-        down = not r.y0 <= (w[1] + w[3]) / 2 <= r.y1
-        n += across or down
-    return n
+        down = w[3] > r.y1 + 1 or w[1] < r.y0 - 1
+        if (across or down) and (w[5], w[6]) in furniture:
+            edge += 1
+        else:
+            side += across
+            end += down and not across
+    return side, end, edge
 
 
 def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
@@ -747,7 +778,8 @@ def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
     rng_np = np.random.default_rng(seed)
     out = pymupdf.open()
     report = {"pages": 0, "handwritten": 0, "kept": 0, "missing": {}, "enlarged": 0, "shrunk": 0,
-              "scale": 1.0, "other_scale": 0, "off_page": []}
+              "scale": 1.0, "other_scale": 0, "off_page": [], "off_page_side": [],
+              "off_page_end": [], "off_page_furniture": [], "off_page_more": 0}
     scales = {}                                     # scale -> pages written at it
     total = len(src) if max_pages is None else min(len(src), max_pages)
     for i in range(total):
@@ -769,8 +801,19 @@ def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
         scale = round(scale, 2) if abs(scale - 1) > 0.01 else 1.0
         scales[scale] = scales.get(scale, 0) + 1
         report["pages"] += 1
-        if _off_page(src[i]) and len(report["off_page"]) < 50:
-            report["off_page"].append(i + 1)                       # page numbers, as people count them
+        side, end, furniture = _off_page(src[i])
+        if side or end or furniture:
+            # Page numbers, as people count them: the first 50, and how many more.
+            if len(report["off_page"]) < 50:
+                report["off_page"].append(i + 1)
+                if side:
+                    report["off_page_side"].append(i + 1)          # past a side
+                if end:
+                    report["off_page_end"].append(i + 1)           # past the top or bottom
+                if furniture:
+                    report["off_page_furniture"].append(i + 1)     # a header or the page number
+            else:
+                report["off_page_more"] += 1
         report["handwritten"] += counts["handwritten"]
         report["kept"] += counts["kept"]
         for char, n in counts["missing"].items():
