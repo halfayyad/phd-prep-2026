@@ -32,7 +32,7 @@ def retune_template(profile):
         factor = (g["hpx"] / g.get("ppt", LEGACY_PPT) / pt_per_em) / now
         for key in ("asc", "desc", "w", "stroke"):
             g[key] *= factor
-    profile.__dict__.pop("_by_char", None)
+    profile.changed()
 
 
 def add_template_page(profile, glyphs, scale):

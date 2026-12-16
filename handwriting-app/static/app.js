@@ -626,11 +626,18 @@ $("convert").onclick = (e) => busy(e.target, "Writing it out…", async () => {
       text += missing.length ? `: ${missing.slice(0, 30).join(" ")}` : ".";
     }
     text += " " + sizeReport(report);
+    const off = report.off_page || [];
+    if (off.length) {
+      const pages = off.length === 1 ? `page ${off[0]}`
+        : `pages ${off.slice(0, -1).join(", ")} and ${off[off.length - 1]}`;
+      text += ` On ${pages}, part of a line runs past the edge of the paper and is cut off: ` +
+              "in your LaTeX, break long equations over several lines, or choose a smaller writing size.";
+    }
     if (!report.handwritten) {
       text = "No text was found in this PDF, so nothing was changed. " +
              "Scanned documents and PDFs whose text is stored as pictures cannot be converted.";
     }
-    status(out, text, !report.handwritten);
+    status(out, text, !report.handwritten || off.length > 0);
   } catch (err) { status(out, err.message, true); }
 });
 
@@ -645,9 +652,10 @@ function sizeSnippet() {
   const margin = parseFloat($("size-margin").value);
   const k = target / base;
   const inches = (v) => `${(v / k).toFixed(3)}in`;
-  // The header and the page number stay inside the margins, as on a full-size page.
+  // The header and the page number go as far from the text as LaTeX puts them, or less
+  // where the small page's margin is narrower, so that they stay on the page.
   const marginPt = (margin * 72) / k;
-  const headsep = Math.min(25 / k, 0.4 * marginPt), footskip = Math.min(30 / k, 0.6 * marginPt);
+  const headsep = Math.min(25, 0.4 * marginPt), footskip = Math.min(30, 0.6 * marginPt);
   $("size-snippet").textContent =
     `% Written at ${target}pt: LaTeX lays the text out on a small page, and\n` +
     `% LaTeX to Handwriting writes that page on a full ${$("size-sheet").selectedOptions[0].text} sheet.\n` +

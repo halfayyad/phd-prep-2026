@@ -23,6 +23,14 @@ from .charset import CAP_HEIGHT_CHARS, XHEIGHT_CHARS, candidates
 X_HEIGHT_EM = 0.431
 CAP_HEIGHT_EM = 0.683
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+# Characters that type sets at one height: capitals, digits, small letters,
+# and small letters with a tall stroke.  A hand writes each kind at about one
+# height too, so a character whose samples are much taller or shorter than the
+# others of its kind (an "F" twice as tall as the "E", a "0" half as tall as
+# the "9": samples that came from unusually large or small writing) is written
+# within SIZE_SPREAD of the usual height of its kind.
+SIZE_KINDS = ("ABCDEFGHIKLMNOPRSTUVWXYZ", "0123456789", "acemnorsuvwxz", "bdhkl")
+SIZE_SPREAD = 0.15
 
 
 def px_per_em(labelled_heights, fallback):
@@ -120,6 +128,12 @@ class Profile:
             json.dump(meta, fh, ensure_ascii=False)
         _retry(lambda: os.replace(tmp, self.meta_path))
 
+    def changed(self):
+        """Forget what was worked out from the samples: call after changing
+        ``glyphs`` or the sizes in it."""
+        self.__dict__.pop("_by_char", None)
+        self.__dict__.pop("_kind_scale", None)
+
     def glyph_path(self, gid):
         if not re.fullmatch(r"[0-9a-f]{12}", gid):
             raise ValueError("bad glyph id")
@@ -138,14 +152,14 @@ class Profile:
             "asc": baseline_row / ppem, "desc": (h - baseline_row) / ppem,
             "w": w / ppem, "stroke": stroke_width(mask) / ppem,
         })
-        self.__dict__.pop("_by_char", None)
+        self.changed()
         return gid
 
     def remove(self, gid):
         """Delete a glyph and save.  The list is saved before the image goes,
         so a failed save cannot leave an entry without its image."""
         self.glyphs = [g for g in self.glyphs if g["id"] != gid]
-        self.__dict__.pop("_by_char", None)
+        self.changed()
         self._cache.pop(gid, None)
         self.save()
         try:
@@ -157,21 +171,49 @@ class Profile:
     def chars(self):
         return sorted({g["char"] for g in self.glyphs})
 
-    def variants(self, ch):
-        """Glyph records to use for ``ch`` (following aliases), or []."""
+    def _own(self, c):
+        """The samples of exactly ``c``.  A stand-in (a letter put together
+        from other strokes, for a letter the writer's sample did not contain)
+        gives way as soon as a real sample of the letter has been added."""
         if not hasattr(self, "_by_char"):
             self._by_char = {}
             for g in self.glyphs:
                 self._by_char.setdefault(g["char"], []).append(g)
+        found = self._by_char.get(c)
+        if not found:
+            return []
+        return [g for g in found if g.get("source") != "standin"] or found
+
+    def variants(self, ch):
+        """Glyph records to use for ``ch`` (following aliases), or []."""
         for c in candidates(ch):
-            if c in self._by_char:
-                found = self._by_char[c]
-                # A stand-in (a letter put together from other strokes, for a
-                # letter the writer's sample did not contain) gives way as soon
-                # as a real sample of the letter has been added.
-                real = [g for g in found if g.get("source") != "standin"]
-                return real or found
+            found = self._own(c)
+            if found:
+                return found
         return []
+
+    def kind_scale(self, char):
+        """The factor that brings the samples of ``char`` to within
+        SIZE_SPREAD of the usual height of its kind in this profile (see
+        SIZE_KINDS): 1.0 for most characters, for characters of no kind, and
+        for kinds the profile has fewer than four characters of."""
+        if not hasattr(self, "_kind_scale"):
+            scale = {}
+            for kind in SIZE_KINDS:
+                heights = {}
+                for c in kind:
+                    found = self._own(c)
+                    if found:
+                        heights[c] = float(np.median([g["asc"] + g["desc"] for g in found]))
+                heights = {c: h for c, h in heights.items() if h > 0}
+                if len(heights) < 4:
+                    continue
+                usual = float(np.median(list(heights.values())))
+                low, high = usual * (1 - SIZE_SPREAD), usual * (1 + SIZE_SPREAD)
+                for c, h in heights.items():
+                    scale[c] = min(max(h, low), high) / h
+            self._kind_scale = scale
+        return self._kind_scale.get(char, 1.0)
 
     def mask(self, gid):
         if gid not in self._cache:

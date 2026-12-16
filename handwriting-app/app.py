@@ -269,7 +269,7 @@ def _update_builtin(target, name):
     if known:
         pages.write(prof.pages_path, known)
     prof.builtin = _builtin_entry(new, name, max(release, mine))
-    prof.__dict__.pop("_by_char", None)
+    prof.changed()
     prof.save()
     app.logger.info("built-in profile %s: %d samples added, %d set aside", name, added, len(aside))
 

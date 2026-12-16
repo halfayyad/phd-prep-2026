@@ -122,11 +122,12 @@ class Stopped(Exception):
         self.dollars = dollars
 
 
-def page_furniture(k, margin_in):
-    """Where the header and the page number go on a page shrunk ``k`` times
-    with ``margin_in`` margins: inside the margins, as on a full-size page."""
+def page_furniture(margin_in):
+    """Where the header and the page number go on a small page with
+    ``margin_in`` margins: as far from the text as LaTeX puts them, or less
+    where the margin is narrower, so that they stay on the page."""
     margin_pt = margin_in * 72
-    return {"headsep": min(HEADSEP_PT / k, 0.4 * margin_pt), "footskip": min(FOOTSKIP_PT / k, 0.6 * margin_pt)}
+    return {"headsep": min(HEADSEP_PT, 0.4 * margin_pt), "footskip": min(FOOTSKIP_PT, 0.6 * margin_pt)}
 
 
 def layout(size_pt, sheet):
@@ -135,7 +136,7 @@ def layout(size_pt, sheet):
     k = size_pt / BASE_PT
     w, h = SHEETS.get(sheet, SHEETS["letter"])
     chars = int((w - 2 * MARGIN_IN) * 72 / k / (0.5 * BASE_PT))
-    return dict({"w": w / k, "h": h / k, "m": MARGIN_IN / k}, **page_furniture(k, MARGIN_IN / k)), chars
+    return dict({"w": w / k, "h": h / k, "m": MARGIN_IN / k}, **page_furniture(MARGIN_IN / k)), chars
 
 
 # Claude's LaTeX goes through clean_body before it is typeset.  Besides tidying

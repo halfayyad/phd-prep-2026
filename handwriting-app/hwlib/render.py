@@ -392,6 +392,10 @@ def render_page(doc, index, profile, zoom, rng, mess, paper, frame=None):
             return g                                        # dots and commas: small anyway
         by, size = usual[ch]
         k = min(max(size / max(g["asc"] + g["desc"] if by == "h" else g["w"], 1e-6), 0.75), 1.33)
+        # ... and a character as a whole to about the height of the others of
+        # its kind: capitals, digits, small letters (see profile.SIZE_KINDS).
+        if unicodedata.normalize("NFKC", ch) == g["char"]:
+            k *= profile.kind_scale(g["char"])
         if abs(k - 1) < 0.02:
             return g
         return dict(g, asc=g["asc"] * k, desc=g["desc"] * k, w=g["w"] * k, stroke=g["stroke"] * k)
@@ -712,6 +716,23 @@ def body_size(doc, pages=6):
     return max(sizes, key=sizes.get) if sizes else None
 
 
+def _off_page(page):
+    """How many words run past the edge of the page.  They are cut off on the
+    sheet too: in LaTeX, a line too wide for the page (often a long equation
+    written larger than it was planned for) sticks out into the margin and,
+    when the margin is narrow, beyond it."""
+    if page.rotation:
+        return 0
+    r = page.rect
+    flags = pymupdf.TEXTFLAGS_WORDS & ~pymupdf.TEXT_MEDIABOX_CLIP     # words wholly outside too
+    n = 0
+    for w in page.get_text("words", clip=pymupdf.INFINITE_RECT(), flags=flags):
+        across = w[2] > r.x1 + 1 or w[0] < r.x0 - 1
+        down = not r.y0 <= (w[1] + w[3]) / 2 <= r.y1
+        n += across or down
+    return n
+
+
 def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
                 dpi=200, seed=None, max_pages=None, progress=None, page_size="auto"):
     """Convert a PDF. Returns (pdf bytes, report dict)."""
@@ -726,7 +747,7 @@ def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
     rng_np = np.random.default_rng(seed)
     out = pymupdf.open()
     report = {"pages": 0, "handwritten": 0, "kept": 0, "missing": {}, "enlarged": 0, "shrunk": 0,
-              "scale": 1.0, "other_scale": 0}
+              "scale": 1.0, "other_scale": 0, "off_page": []}
     scales = {}                                     # scale -> pages written at it
     total = len(src) if max_pages is None else min(len(src), max_pages)
     for i in range(total):
@@ -748,6 +769,8 @@ def convert_pdf(pdf_bytes, profile, ink="blue", paper="white", messiness=1.0,
         scale = round(scale, 2) if abs(scale - 1) > 0.01 else 1.0
         scales[scale] = scales.get(scale, 0) + 1
         report["pages"] += 1
+        if _off_page(src[i]) and len(report["off_page"]) < 50:
+            report["off_page"].append(i + 1)                       # page numbers, as people count them
         report["handwritten"] += counts["handwritten"]
         report["kept"] += counts["kept"]
         for char, n in counts["missing"].items():

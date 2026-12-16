@@ -86,7 +86,7 @@ The readers have been tried on simulated photos and scans only (tilted, shadowed
 ## How the conversion works
 
 - Each PDF page is read with MuPDF, which reports every glyph LaTeX placed: its character, font size, baseline and the exact box of its outline.
-- A handwritten sample of that character is drawn at the same baseline and size, with small random changes in size, slant and position, alternating between your samples. Samples are first brought to one size per character (pages photographed at different distances give samples of different sizes), and the words of a page are narrowed by one common amount where they can be, so that all the words come out the same size.
+- A handwritten sample of that character is drawn at the same baseline and size, with small random changes in size, slant and position, alternating between your samples. Samples are first brought to one size per character (pages photographed at different distances give samples of different sizes), a character much taller or shorter than the others of its kind (capitals, digits, small letters, small letters with a tall stroke) is brought to within 15% of their height, and the words of a page are narrowed by one common amount where they can be, so that all the words come out the same size.
 - Each word is written as a whole: its letters one after the other, a little apart, and the word narrowed as a whole until it fits a little inside the space LaTeX gave it. Handwriting is wider than type, so this is what keeps the spaces between words open: a word never runs into the next one. A letter narrowed a lot keeps the weight of its strokes, and a letter on its own (an "I") keeps its height and may take a little of the space beside it.
 - Accents TeX sets as separate glyphs (`\'e`, `` \`a ``, `\^o`, `\=x`, `\vec{v}`...) are written over the handwritten letter, which stays part of its word. Brackets inside a line are written as tall as the typeset ones (or a little taller); vertical bars and `\big` brackets take the typeset height.
 - Symbols TeX assembles from parts are recognised and written as one symbol: tall brackets around matrices and `cases`, `≠`, `↦`, big operators, radicals, wide hats.
@@ -102,10 +102,10 @@ The app writes each word where LaTeX put it, so the writing is as large as the L
 ```latex
 \usepackage{geometry}
 \geometry{paperwidth=3.102in, paperheight=4.015in, margin=0.365in,
-          headsep=9.12pt, footskip=10.95pt}
+          headsep=10.51pt, footskip=15.77pt}
 ```
 
-(`headsep` and `footskip` keep the page number and any header inside the margins, as on a full-size page.) Compile again and convert the new PDF. With "Page size: Automatic" the app sees the small pages and writes each on a Letter or A4 sheet (whichever is nearer in shape), and says how large the writing came out. It enlarges only pages of a sheet's shape that are at least 1.2 times smaller than it: slides and half-letter pages are written at their own size. About 5 words fit on a line at 30pt, so long equations need breaking over several lines. "As in the PDF" keeps the pages at their own size; "Letter" and "A4" fit every page to that sheet, making larger pages smaller. Ruled and squared paper keeps the spacing of real paper, however much a page is enlarged.
+(`headsep` and `footskip` put the page number and any header as far from the text as LaTeX does, or a little nearer where the margin is narrow, so that they stay on the page.) Compile again and convert the new PDF. With "Page size: Automatic" the app sees the small pages and writes each on a Letter or A4 sheet (whichever is nearer in shape), and says how large the writing came out. It enlarges only pages of a sheet's shape that are at least 1.2 times smaller than it: slides and half-letter pages are written at their own size. About 5 words fit on a line at 30pt, so long equations need breaking over several lines: LaTeX lets a line that is too wide stick out into the margin, and with the narrow margins of these small pages it can run past the edge of the paper. The app then names the pages where part of a line is cut off. "As in the PDF" keeps the pages at their own size; "Letter" and "A4" fit every page to that sheet, making larger pages smaller. Ruled and squared paper keeps the spacing of real paper, however much a page is enlarged.
 
 ## Solving questions
 
