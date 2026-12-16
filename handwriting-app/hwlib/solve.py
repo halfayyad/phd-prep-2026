@@ -5,6 +5,7 @@ import base64
 import io
 import re
 import threading
+import time
 
 import numpy as np
 import pymupdf
@@ -14,6 +15,9 @@ MODEL = "claude-opus-5-5"
 EFFORT, FIX_EFFORT = "high", "medium"
 MAX_TOKENS = 128000                    # the most Claude Opus 5.5 writes in one reply (thinking included)
 FALLBACKS = "server-side-fallback-2026-07-01"   # beta: a declined request is retried on another model
+TRIES = 4                              # a request Anthropic turns away for now (busy...) is sent up to 4 times
+STOP_WAIT = 120                        # seconds Stop waits for a request already on its way, for its cost
+CHARS_PER_TOKEN = 4                    # for the least a reply cut off cost: what it wrote, in tokens
 # Dollars per million tokens (input, output), for the estimate shown after a run.
 PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-opus-5": (5.0, 25.0), "claude-opus-4-8": (5.0, 25.0),
           "claude-opus-4-7": (5.0, 25.0), "claude-sonnet-5-5": (2.0, 10.0), "claude-sonnet-5": (2.0, 10.0),
@@ -106,20 +110,26 @@ wide must be split over several lines (in align* or gather*), not shrunk."""
 
 class SolveError(Exception):
     """Something the user can read: why the questions could not be solved.
-    ``dollars``: what the requests that failed cost all the same."""
+    ``dollars``: what the requests that failed cost all the same; ``floor``:
+    whether that is only the least they cost (a reply that broke off)."""
 
-    def __init__(self, message, dollars=0.0):
+    def __init__(self, message, dollars=0.0, floor=False):
         super().__init__(message)
         self.dollars = dollars
+        self.floor = floor
 
 
 class Stopped(Exception):
     """The user stopped the run.  ``dollars``: the least the request that was
-    cut off costs (the questions it had read)."""
+    cut off costs (the questions it had read, and what it had written);
+    ``text``: what it had written.  solve() adds ``body`` and ``note``: the
+    answers kept for typesetting, and what to tell the user about them."""
 
-    def __init__(self, dollars=0.0):
+    def __init__(self, dollars=0.0, text=""):
         super().__init__("stopped")
         self.dollars = dollars
+        self.text = text
+        self.body = self.note = None
 
 
 def page_furniture(margin_in):
@@ -140,11 +150,12 @@ def layout(size_pt, sheet):
 
 
 # Claude's LaTeX goes through clean_body before it is typeset.  Besides tidying
-# it, that takes out every way LaTeX has of reading or writing other files,
+# it, that takes out the ways LaTeX has of reading or writing other files,
 # running programs, or making such a command out of plain text (\csname, ^^5c,
-# a changed \catcode, \begin{\name}), so that text slipped into the questions
-# cannot get the answers to show a file of this computer.  The TeX run itself
-# is restricted too (see tex.run_latex).
+# a changed \catcode, \begin{\name}), to make it harder for text slipped into
+# the questions to get the answers to show a file of this computer.  It is not
+# complete (README, Safety).  The TeX run itself is restricted too (see
+# tex.run_latex).
 _FORBIDDEN = frozenset("""read readline write immediate special catcode lccode uccode lowercase uppercase
 MakeLowercase MakeUppercase MakeTitlecase csname endcsname lastnamedcs begincsname ifcsname scantokens
 scantextokens makeatletter makeatother ExplSyntaxOn ExplSyntaxOff UseName ExpandArgs csuse usepackage
@@ -355,34 +366,99 @@ def cost(usage, model):
 
 
 def _ask(client, system, content, effort, progress, stopped):
-    """One streamed request: (the text of the reply, dollars, whether it was cut
-    off at MAX_TOKENS).
+    """One request, streamed: (the text of the reply, dollars, how it ended:
+    None when it was finished, "max_tokens" when it was cut off there, or
+    "broken" when the reply ended before Anthropic said it was finished; then
+    dollars counts only what is known of it).
 
-    The request runs in a thread of its own, so that Stop works at once, even
-    while Claude thinks and nothing arrives (the stream then carries only
-    pings, which the library does not pass on)."""
-    box, done = {}, threading.Event()
+    A request Anthropic turns away for now (busy, a rate limit, a fault of its
+    own), or that cannot reach it, is sent again, up to TRIES times in all.
+    That is done here rather than by the library for Claude, so that Stop also
+    works while it waits to send it again, and a stopped request is not sent
+    again.  ``progress(phase, n)`` is told what happens."""
+    for attempt in range(TRIES):
+        if stopped():
+            raise Stopped()
+        try:
+            return _ask_once(client, system, content, effort, progress, stopped)
+        except Stopped:
+            raise
+        except Exception as exc:                            # noqa: BLE001 - sent again, or passed on
+            wait = _retry_wait(exc, attempt)
+            if wait is None or attempt == TRIES - 1:
+                raise
+        progress("waiting", attempt + 2)
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            if stopped():
+                raise Stopped()
+            time.sleep(0.2)
+    raise AssertionError("not reached")
+
+
+def _retry_wait(exc, attempt):
+    """Seconds to wait before sending a request again that failed with ``exc``,
+    or None if it is not to be sent again.  As the library for Claude would:
+    only a request that Anthropic turned away before its reply began (busy, a
+    rate limit, a fault of its own) or that could not reach it, never a reply
+    that broke off (that one is paid for)."""
+    if getattr(exc, "began", False):
+        return None
+    try:
+        import anthropic
+    except ImportError:
+        return None
+    headers = {}
+    if isinstance(exc, anthropic.APIStatusError):
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None) or {}
+        told = headers.get("x-should-retry")
+        if told == "false" or (told != "true" and exc.status_code not in (408, 409, 429)
+                               and exc.status_code < 500):
+            return None
+    elif not isinstance(exc, anthropic.APIConnectionError):
+        return None
+    for name, scale in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+        try:
+            after = float(headers.get(name)) * scale
+        except (TypeError, ValueError):
+            continue
+        if after > 0:
+            return min(after, 60.0)
+    return min(0.5 * 2 ** attempt, 8.0)
+
+
+def _ask_once(client, system, content, effort, progress, stopped):
+    """One try of _ask.  The request runs in a thread of its own, so that Stop
+    works at once, even while Claude thinks and nothing arrives (the stream
+    then carries only pings, which the library does not pass on)."""
+    box, done = {"parts": []}, threading.Event()
 
     def work():
         written = 0
         try:
-            with client.beta.messages.stream(
+            if box.get("abandoned"):
+                return
+            with client.with_options(max_retries=0).beta.messages.stream(
                     model=MODEL, max_tokens=MAX_TOKENS, system=system,
                     thinking={"type": "adaptive"}, output_config={"effort": effort},
                     messages=[{"role": "user", "content": content}],
                     betas=[FALLBACKS], fallbacks="default") as stream:
                 box["stream"] = stream
                 for event in stream:
+                    if event.type == "message_start":
+                        box["started"] = event.message          # what it costs is known from here
                     if box.get("abandoned"):
                         return
-                    if event.type == "message_start":
-                        box["started"] = event.message
-                    elif event.type == "content_block_start":
+                    if event.type == "content_block_start":
                         if event.content_block.type in ("thinking", "redacted_thinking"):
                             progress("thinking", written)
                     elif event.type == "text":
+                        box["parts"].append(event.text)
                         written += len(event.text)
                         progress("writing", written)
+                    elif event.type == "message_stop":
+                        box["complete"] = True
                 box["final"] = stream.get_final_message()
         except BaseException as exc:                     # noqa: BLE001 - handed to the caller
             box["error"] = exc
@@ -396,26 +472,41 @@ def _ask(client, system, content, effort, progress, stopped):
             stream = box.get("stream")
             if stream is not None:
                 threading.Thread(target=_close, args=(stream,), daemon=True).start()
-            raise Stopped(_least_cost(box))
+            else:
+                # The questions are still being sent, or Anthropic has yet to take them: it
+                # charges for them all the same, which is known only once its reply begins.
+                progress("stopping", 0)
+                done.wait(STOP_WAIT)
+            raise Stopped(_least_cost(box), "".join(box["parts"]))
     if stopped():
-        raise Stopped(_least_cost(box) if "final" not in box else cost(box["final"].usage, box["final"].model))
+        dollars = cost(box["final"].usage, box["final"].model) if "final" in box else _least_cost(box)
+        raise Stopped(dollars, "".join(box["parts"]))
     if "error" in box:
         error = box["error"]
         try:
-            error.dollars = _least_cost(box)      # a reply that broke off is paid for all the same
-        except Exception:                         # noqa: BLE001 - only the estimate is lost
+            error.began = "started" in box         # a reply that broke off: not sent again
+            error.dollars = _least_cost(box)       # and paid for all the same,
+            error.floor = error.began              # at least that much
+        except Exception:                          # noqa: BLE001 - only the estimate is lost
             pass
         raise error
     final = box["final"]
+    text = "".join(b.text for b in final.content if b.type == "text")
+    if not box.get("complete") or final.stop_reason is None:
+        # The reply ended before Anthropic said it was finished (a connection that was cut
+        # off cleanly, say): what it wrote is kept, and its cost is only partly known.
+        dollars = max(cost(final.usage, getattr(final, "model", MODEL)), _least_cost(box))
+        if not text.strip():
+            raise SolveError("Claude's reply broke off before it had written anything. Try again.", dollars, True)
+        return text, dollars, "broken"
     dollars = cost(final.usage, getattr(final, "model", MODEL))
     if final.stop_reason == "refusal":
         details = getattr(final, "stop_details", None)
         why = getattr(details, "explanation", None) if details else None
         raise SolveError("Claude declined to answer these questions." + (f" ({why})" if why else ""), dollars)
-    text = "".join(b.text for b in final.content if b.type == "text")
     if not text.strip():
         raise SolveError("Claude sent back no answers. Try again.", dollars)
-    return text, dollars, final.stop_reason == "max_tokens"
+    return text, dollars, "max_tokens" if final.stop_reason == "max_tokens" else None
 
 
 def _close(stream):
@@ -426,15 +517,18 @@ def _close(stream):
 
 
 def _least_cost(box):
-    """What a request cut off costs at least: the questions it had read."""
+    """What a request cut off costs at least: the questions it had read, and
+    what it had written (the thinking it did is not known, nor counted)."""
     started = box.get("started")
     if started is None:
         return 0.0
     usage = started.usage
-    price_in, _ = PRICES.get(getattr(started, "model", None) or MODEL, PRICES[MODEL])
+    price_in, price_out = PRICES.get(getattr(started, "model", None) or MODEL, PRICES[MODEL])
     get = lambda key: getattr(usage, key, None) or 0                      # noqa: E731
-    return (get("input_tokens") + 1.25 * get("cache_creation_input_tokens")
-            + 0.1 * get("cache_read_input_tokens")) * price_in / 1e6
+    written = sum(len(part) for part in box.get("parts", ())) // CHARS_PER_TOKEN
+    return ((get("input_tokens") + 1.25 * get("cache_creation_input_tokens")
+             + 0.1 * get("cache_read_input_tokens")) * price_in
+            + max(get("output_tokens"), written) * price_out) / 1e6
 
 
 _SECTION = re.compile(r"\\section\*?\s*\{")
@@ -452,18 +546,45 @@ def _complete_part(text):
 
 
 def solve(client, blocks, copy_questions, size_pt, sheet, progress, stopped):
-    """Ask Claude for the answers: (body, dollars, a note for the user or None)."""
+    """Ask Claude for the answers: (body, dollars, a note for the user or None,
+    whether dollars counts only part of what the reply cost)."""
     _, chars = layout(size_pt, sheet)
     system = SYSTEM.format(chars=chars, math=max(12, int(chars * 0.6)), copy=COPY[bool(copy_questions)])
     content = list(blocks) + [{"type": "text", "text": "Solve these questions."}]
-    text, dollars, cut = _ask(client, system, content, EFFORT, progress, stopped)
+    try:
+        text, dollars, end = _ask(client, system, content, EFFORT, progress, stopped)
+    except Stopped as exc:
+        if exc.text.strip():                 # what Claude had written is kept for typesetting
+            exc.body, exc.note = _stopped_body(exc.text)
+        raise
     note = None
-    if cut:
+    if end == "max_tokens":
         text, last = _complete_part(text)
         note = (f"Claude ran out of room after {last}: send the questions after it again, on their own."
                 if last else "Claude ran out of room, so the end of the answers is missing: "
                              "send fewer questions at a time.")
-    return clean_body(text), dollars, note
+    elif end == "broken":
+        text, last = _complete_part(text)
+        note = (f"Claude's reply broke off after {last}: send the questions after it again, on their own."
+                if last else "Claude's reply broke off, so the end of the answers is missing: "
+                             "send the questions again.")
+    return clean_body(text), dollars, note, end == "broken"
+
+
+def _stopped_body(text):
+    """What is kept of answers Claude was stopped in the middle of: (body, note).
+    The questions it had finished are kept to be typeset; what it had begun of
+    the next one follows them as LaTeX comments, which typeset as nothing."""
+    kept, _ = _complete_part(text)
+    rest = text[len(kept):].strip("\n")
+    if len(kept) == len(text) or not rest.strip():
+        return clean_body(text), ("Stopped while Claude was writing. What it had written is below; its end "
+                                  "is unfinished, so finish or remove it before you typeset it.")
+    begun = "".join("% " + line + "\n" for line in rest.splitlines())
+    body = clean_body(kept.rstrip() + "\n\n% What Claude had begun of the next answer when it was stopped:\n"
+                      + begun)
+    return body, ("Stopped while Claude was writing. The answers it had finished are below, ready to "
+                  "typeset; what it had begun of the next one is kept after them as LaTeX comments.")
 
 
 def fix(client, body, errors, wide, size_pt, sheet, progress, stopped):
@@ -477,7 +598,9 @@ def fix(client, body, errors, wide, size_pt, sheet, progress, stopped):
     found += [f"- Line {n} is {pt:.0f}pt too wide for the page.{show(n)}" for n, pt in wide]
     content = [{"type": "text", "text": "Problems (line numbers count the lines of the body from 1):\n"
                 + "\n".join(found) + "\n\nThe body:\n\n" + body}]
-    text, dollars, cut = _ask(client, FIX_SYSTEM.format(chars=chars), content, FIX_EFFORT, progress, stopped)
-    if cut:
+    text, dollars, end = _ask(client, FIX_SYSTEM.format(chars=chars), content, FIX_EFFORT, progress, stopped)
+    if end == "max_tokens":
         raise SolveError("Claude's correction was too long to finish.", dollars)
+    if end == "broken":
+        raise SolveError("Claude's correction broke off before the end.", dollars, True)
     return clean_body(text), dollars

@@ -652,16 +652,20 @@ function sizeSnippet() {
   const margin = parseFloat($("size-margin").value);
   const k = target / base;
   const inches = (v) => `${(v / k).toFixed(3)}in`;
-  // The header and the page number go as far from the text as LaTeX puts them, or less
-  // where the small page's margin is narrower, so that they stay on the page.
+  // The header and the page number go as far from the text as LaTeX puts them, or nearer
+  // where the small page's margin is narrower. They get room for a line of text (as fancyhdr
+  // needs), and where that does not fit in the margin they go inside it, so they stay on the page.
   const marginPt = (margin * 72) / k;
-  const headsep = Math.min(25, 0.4 * marginPt), footskip = Math.min(30, 0.6 * marginPt);
+  const room = 1.25 * base + 1;
+  const headsep = Math.min(25, 0.4 * marginPt), footskip = Math.max(room, Math.min(30, 0.6 * marginPt));
+  const inside = (room + headsep > marginPt ? ", includehead" : "") +
+                 (footskip + 0.3 * base > marginPt ? ", includefoot" : "");
   $("size-snippet").textContent =
     `% Written at ${target}pt: LaTeX lays the text out on a small page, and\n` +
     `% LaTeX to Handwriting writes that page on a full ${$("size-sheet").selectedOptions[0].text} sheet.\n` +
     "\\usepackage{geometry}\n" +
-    `\\geometry{paperwidth=${inches(w)}, paperheight=${inches(h)}, margin=${inches(margin)},\n` +
-    `          headsep=${headsep.toFixed(2)}pt, footskip=${footskip.toFixed(2)}pt}`;
+    `\\geometry{paperwidth=${inches(w)}, paperheight=${inches(h)}, margin=${inches(margin)}${inside},\n` +
+    `          headheight=${room.toFixed(2)}pt, headsep=${headsep.toFixed(2)}pt, footskip=${footskip.toFixed(2)}pt}`;
   const words = Math.max(1, Math.round((w - 2 * margin) * 72 / k / (0.5 * base) / 6));
   $("size-note").textContent = k < 1.2
     ? "That is about the size of your text already: the app writes it as it is."
@@ -702,14 +706,17 @@ function sizeReport(report) {
 
 /* ---------- solving questions ---------- */
 let solveRun = null;                 // id of the run shown
-let solveWorking = false;            // a run is at work: no second one is started
+let solveWorking = false;            // the run shown is at work
+let runningId = null;                // the run at work, shown or not: no second one is started meanwhile
 let profileGlyphs = 0;               // samples in the profile chosen: none, no solving
 let solverTimer = null;
 const MB = (n) => Math.round(n / 1048576);
 
 function solveButtons() {
-  $("solve").disabled = solveWorking || !current || profileGlyphs === 0;
-  $("solve-retypeset").disabled = solveWorking || !current || profileGlyphs === 0;
+  const working = solveWorking || Boolean(runningId);
+  $("solve").disabled = working || !current || profileGlyphs === 0;
+  $("solve-retypeset").disabled = working || !current || profileGlyphs === 0;
+  $("solve-other").hidden = !runningId || runningId === solveRun;
 }
 
 function runLabel(r) {
@@ -738,16 +745,27 @@ async function loadSolver() {
   let text;
   if (L.downloading && d) {
     text = d.step === "unpack" ? `LaTeX: setting it up (${d.done.toLocaleString()} of ${d.total.toLocaleString()} files)…`
-                               : `LaTeX: downloading it (${MB(d.done)} of ${MB(d.total)} MB)…`;
+         : d.step === "check" ? "LaTeX: trying it out…"
+         : `LaTeX: downloading it (${MB(d.done)} of ${MB(d.total)} MB)…`;
   } else if (L.ready) {
     text = `LaTeX: ${L.name === "LaTeX" ? "found on this computer" : L.name}, for typesetting the answers.`;
+  } else if (L.blocked) {
+    text = "LaTeX: the LaTeX the app downloaded does not run on this computer: a security program may be " +
+      "stopping it. Install MiKTeX (miktex.org), which the app then uses, or press “Try LaTeX again”.";
   } else {
     text = (d && d.state === "failed" ? `LaTeX: ${d.error} ` : "LaTeX: not on this computer yet. ") +
       `The app downloads it (${L.download_mb} MB, only once) the first time it is needed.`;
   }
   $("latex-status").textContent = text;
   $("latex-get").hidden = L.ready || L.downloading;
-  if (L.downloading) solverTimer = setTimeout(loadSolver, 1500);
+  $("latex-get").textContent = L.blocked ? "Try LaTeX again" : "Download LaTeX now";
+  // While a run is at work that is not the one shown, the list is looked at again
+  // until it ends: Solve waits for it, and its label says how it ended.
+  runningId = s.running || null;
+  solveButtons();
+  if (L.downloading || (runningId && runningId !== solveRun)) {
+    solverTimer = setTimeout(loadSolver, L.downloading ? 1500 : 3000);
+  }
   // Earlier answers, newest first: they are kept on this computer (the last ten).
   const pick = $("solve-history");
   const runs = s.runs || [];
@@ -763,6 +781,7 @@ async function loadSolver() {
 }
 
 $("solve-history").onchange = (e) => { if (e.target.value) follow(e.target.value); };
+$("solve-show-running").onclick = () => { if (runningId) follow(runningId); };
 
 $("claude-key-save").onclick = (e) => busy(e.target, "Checking…", async () => {
   const key = $("claude-key").value.trim();
@@ -834,7 +853,10 @@ $("solve-retypeset").onclick = (e) => busy(e.target, "Starting…", async () => 
 }).finally(solveButtons);
 
 function dollars(run) {
-  return run.dollars >= 0.005 ? ` Claude's work cost about $${run.dollars.toFixed(2)}.` : "";
+  if (!(run.dollars >= 0.005)) return "";
+  return run.cost_floor
+    ? ` Claude's work cost at least $${run.dollars.toFixed(2)} (a reply was cut off before Anthropic said its full cost).`
+    : ` Claude's work cost about $${run.dollars.toFixed(2)}.`;
 }
 
 function follow(id) {
@@ -861,6 +883,7 @@ function follow(id) {
       $("solve-stop").hidden = true;
       $("solve-body").readOnly = false;
       solveWorking = false;
+      if (runningId === id) runningId = null;
       solveButtons();
       return status(out, err.message, true);
     }
@@ -868,6 +891,8 @@ function follow(id) {
     if (solveRun !== id) return;
     const working = run.state === "working";
     solveWorking = working;
+    if (working) runningId = id;
+    else if (runningId === id) runningId = null;
     solveButtons();
     $("solve-stop").hidden = !working;
     $("solve-body").readOnly = working;          // what is being typeset is not changed meanwhile
@@ -879,7 +904,7 @@ function follow(id) {
       return;
     }
     showRun(run);
-    if (sawWorking) loadSolver();                              // the list shows how it ended
+    if (sawWorking || runningId) loadSolver();                 // the list shows how it ended
   };
   tick();
 }
@@ -903,18 +928,24 @@ function showRun(run) {
   if (!preview.hidden) preview.src = `${base}handwritten?t=${Date.now()}`;
   if (run.state === "done") {
     const r = run.report || {};
-    let text = (run.retyped ? "Written again from your LaTeX" : "Done") +
-      `: ${r.pages} page${r.pages === 1 ? "" : "s"} written by hand` +
-      (r.written_size ? `, at about ${Math.round(r.written_size)}pt.` : ".");
+    let text = (run.retyped ? "Written again from your LaTeX" : "Done") + (r.pages
+      ? `: ${r.pages} page${r.pages === 1 ? "" : "s"} written by hand` +
+        (r.written_size ? `, at about ${Math.round(r.written_size)}pt.` : ".")
+      : ".");
     if (r.kept) text += ` ${r.kept} characters were left typeset because your handwriting has no sample for them.`;
     text += run.retyped ? " Claude was not asked again, so this cost nothing." : dollars(run);
     status(out, text + (run.warning ? " " + run.warning : ""), Boolean(run.warning));
   } else if (run.state === "stopped") {
-    status(out, (run.error || "Stopped.") + (run.retyped ? "" : dollars(run)) +
-                (run.body ? " The LaTeX Claude wrote is below: you can typeset it." : ""), Boolean(run.error));
+    let text = (run.error || "Stopped.") + (run.retyped ? "" : dollars(run));
+    if (run.warning) text += " " + run.warning;
+    else if (run.body && !run.retyped) text += " The LaTeX Claude wrote is below: you can typeset it.";
+    if (run.stale && files.length) text += " The PDFs below were made from the LaTeX before your last change.";
+    status(out, text, Boolean(run.error));
     if (run.body && !files.includes("handwritten")) $("solve-edit").open = true;
   } else {
-    status(out, (run.error || "It did not work.") + (run.retyped ? "" : dollars(run)), true);
+    let text = (run.error || "It did not work.") + (run.retyped ? "" : dollars(run));
+    if (run.stale && files.length) text += " The PDFs below were made from the LaTeX before your last change.";
+    status(out, text, true);
     if (run.body) $("solve-edit").open = true;
   }
 }

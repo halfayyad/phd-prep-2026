@@ -856,7 +856,9 @@ SOLVE_FILES = {"handwritten": ("answers-handwritten.pdf", "application/pdf"),
 RUN_FILE = "run.json"
 # What the page is told about a run, and what is kept of it on disk.
 RUN_KEYS = ("id", "created", "title", "state", "step", "detail", "error", "warning", "dollars", "report",
-            "body", "files", "options", "retyped")
+            "body", "files", "options", "retyped",
+            "cost_floor",       # dollars is only the least it cost: a reply was cut off before Anthropic said
+            "stale")            # the PDFs are of the LaTeX from before (the new LaTeX is being, or failed to be, typeset)
 
 
 def _claude_key():
@@ -1021,6 +1023,8 @@ def _save_run(run):
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(_solve_public(run), f)
+            f.flush()
+            os.fsync(f.fileno())        # on disk before it replaces the last: a power cut leaves one whole
         _retry(lambda: os.replace(tmp, os.path.join(folder, RUN_FILE)))
     except (OSError, TypeError, ValueError):
         app.logger.exception("could not keep run %s", run["id"])
@@ -1058,14 +1062,18 @@ def _load_runs():
         folder = os.path.join(SOLUTIONS, name)
         if not re.fullmatch(r"[0-9a-f]{12}", name) or not os.path.isdir(folder):
             continue
-        try:
-            with open(os.path.join(folder, RUN_FILE), encoding="utf-8") as f:
-                saved = json.load(f)
-            if not isinstance(saved, dict) or saved.get("id") != name:
-                raise ValueError("not this run")
-        except (OSError, ValueError):
-            shutil.rmtree(folder, ignore_errors=True)
-            continue
+        saved = _read_run(folder, name)
+        if saved is None:
+            # Its record is lost (the computer stopped as it was written, say), but not
+            # necessarily its answers: those are shown with what can be had of them.
+            present = [k for k, (file, _) in SOLVE_FILES.items() if os.path.isfile(os.path.join(folder, file))]
+            if not present:
+                shutil.rmtree(folder, ignore_errors=True)       # a run that never got going
+                continue
+            saved = {"id": name, "title": "answers whose record was damaged", "state": "stopped",
+                     "step": "Stopped", "files": present, "body": _body_of(folder),
+                     "error": "The record of this run was damaged (the computer may have stopped suddenly), "
+                              "so only its files are shown."}
         run = {k: saved.get(k) for k in RUN_KEYS}
         run["files"] = [k for k in (run["files"] or []) if k in SOLVE_FILES
                         and os.path.isfile(os.path.join(folder, SOLVE_FILES[k][0]))]
@@ -1086,10 +1094,37 @@ def _load_runs():
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def _read_run(folder, name):
+    """The record of a run kept in ``folder``, or None if it cannot be read:
+    the last one written whole (run.json, or the copy written to replace it)."""
+    for file in (RUN_FILE, RUN_FILE + ".tmp"):
+        try:
+            with open(os.path.join(folder, file), encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(saved, dict) and saved.get("id") == name:
+            return saved
+    return None
+
+
+def _body_of(folder):
+    """The body of the LaTeX kept in ``folder`` (see solver.document), or None."""
+    try:
+        with open(os.path.join(folder, SOLVE_FILES["tex"][0]), encoding="utf-8") as f:
+            source = f.read()
+    except (OSError, ValueError):
+        return None
+    head, begin, rest = source.partition("\\begin{document}\n")
+    body, end, _ = rest.rpartition("\\end{document}")
+    return body if begin and end and body.strip() else None
+
+
 def _new_run(options, title):
     run = {"id": uuid.uuid4().hex[:12], "created": time.time(), "title": title, "state": "working",
            "step": "Starting", "detail": "", "error": None, "warning": None, "dollars": 0.0, "report": None,
-           "body": None, "files": [], "options": options, "retyped": False, "stop": threading.Event()}
+           "body": None, "files": [], "options": options, "retyped": False, "cost_floor": False,
+           "stale": False, "stop": threading.Event()}
     os.makedirs(_solve_folder(run))             # first: a run that cannot be kept is never listed
     _save_run(run)
     with _solves_lock:
@@ -1190,11 +1225,11 @@ def solve_typeset(run_id):
     try:
         if run["state"] == "working":
             abort(409, "This run is still working.")
-        for kind in run["files"]:
-            _remove_file(os.path.join(_solve_folder(run), SOLVE_FILES[kind][0]))
-        run.update(state="working", step="Typesetting", detail="", error=None, warning=None, report=None,
-                   files=[], options=options, retyped=True, body=solver.clean_body(body),
-                   stop=threading.Event())
+        # The PDFs made before are kept until new ones replace them: they can still be
+        # downloaded meanwhile, and stay if the new LaTeX cannot be typeset.
+        run.update(state="working", step="Typesetting", detail="", error=None, warning=None,
+                   options=options, retyped=True, body=solver.clean_body(body), stop=threading.Event(),
+                   stale=any(k in run["files"] for k in ("typeset", "handwritten")))
         begun = True
         _save_run(run)
         threading.Thread(target=_solve_run, args=(run, None), daemon=True).start()
@@ -1222,10 +1257,29 @@ def _prepare_latex():
     """While Claude works: try out the LaTeX there is, or start downloading one."""
     try:
         engine, _ = _latex.engine()
-        if engine is None and not _latex.describe()["downloading"]:
+        if engine is None and not _latex.describe()["downloading"] and not _latex.blocked():
             _latex.fetch(wait=False)
     except Exception:                                           # noqa: BLE001 - tried again when needed
         app.logger.exception("getting LaTeX ready failed")
+
+
+def _claude_progress(run, stopped, writing):
+    """What the page is told while Claude works (see solver._ask)."""
+    def progress(phase, n):
+        if phase == "stopping":
+            run.update(step="Stopping", detail="Waiting for Anthropic to take the questions already sent, "
+                                                "to know what they cost")
+        elif stopped():
+            return
+        elif phase == "waiting":
+            run.update(step="Anthropic is busy: Claude will be asked again in a moment",
+                       detail=f"Try {n} of {solver.TRIES}")
+        elif writing and phase == "thinking" and not n:
+            run.update(step="Claude is working out the answers",
+                       detail="This can take a few minutes for hard questions.")
+        elif writing and phase == "writing":
+            run.update(step="Claude is writing the answers", detail=f"{n:,} characters so far")
+    return progress
 
 
 def _solve_run(run, blocks):
@@ -1243,31 +1297,30 @@ def _solve_run(run, blocks):
                 client = _claude_client()
             except ImportError:
                 raise solver.SolveError("The library for Claude is missing: run the installer again.") from None
+            if stopped():
+                raise solver.Stopped()
             run.update(step="Claude is reading the questions", detail="")
-
-            def progress(phase, written):
-                if stopped():
-                    return
-                if phase == "thinking" and not written:
-                    run.update(step="Claude is working out the answers",
-                               detail="This can take a few minutes for hard questions.")
-                elif phase == "writing":
-                    run.update(step="Claude is writing the answers", detail=f"{written:,} characters so far")
-            body, dollars, note = solver.solve(client, blocks, opts["copy"], opts["size"],
-                                               opts["convert"]["page_size"], progress, stopped)
+            body, dollars, note, partly = solver.solve(client, blocks, opts["copy"], opts["size"],
+                                                       opts["convert"]["page_size"],
+                                                       _claude_progress(run, stopped, True), stopped)
             run["dollars"] += dollars
-            run.update(body=body, warning=note)
+            run.update(body=body, warning=note, cost_floor=bool(run.get("cost_floor") or partly))
             _save_run(run)
         _typeset_and_write(run, client)
         run.update(state="done", step="Done", detail="")
     except (solver.Stopped, tex.Stopped) as exc:
-        run["dollars"] += getattr(exc, "dollars", 0.0)
+        dollars = getattr(exc, "dollars", 0.0)
+        run["dollars"] += dollars
+        if dollars:
+            run["cost_floor"] = True                  # a reply cut off: Anthropic never said the whole cost
+        if getattr(exc, "body", None):
+            run.update(body=exc.body, warning=exc.note)
         run.update(state="stopped", step="Stopped", detail="", error=None)
     except (solver.SolveError, tex.TexError) as exc:
-        run["dollars"] += getattr(exc, "dollars", 0.0)
+        _add_cost(run, exc)
         run.update(state="failed", step="Stopped", detail="", error=str(exc))
     except Exception as exc:                                    # noqa: BLE001 - told to the user
-        run["dollars"] += getattr(exc, "dollars", 0.0) or 0.0
+        _add_cost(run, exc)
         message = _claude_error(exc)
         if message is None:
             app.logger.exception("solving failed")
@@ -1278,17 +1331,34 @@ def _solve_run(run, blocks):
         _solving.release()
 
 
+def _add_cost(run, exc):
+    """Count what a request that failed cost all the same (see solver.SolveError)."""
+    try:
+        dollars = float(getattr(exc, "dollars", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        dollars = 0.0
+    run["dollars"] += dollars
+    if dollars and getattr(exc, "floor", False):
+        run["cost_floor"] = True                    # a reply broke off: Anthropic never said the whole cost
+
+
 def _write_solve_file(run, kind, data):
+    """Write one of the run's files whole, in place of the one before (which
+    can be downloaded until then)."""
     name = SOLVE_FILES[kind][0]
     path = os.path.join(_solve_folder(run), name)
-    if isinstance(data, str):
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(data)
-    else:
-        with open(path, "wb") as f:
-            f.write(data)
+    tmp = path + ".part"
+    with open(tmp, "wb") as f:
+        f.write(data.encode("utf-8") if isinstance(data, str) else data)
+    _retry(lambda: os.replace(tmp, path))
     if kind not in run["files"]:
         run["files"].append(kind)
+
+
+def _drop_solve_file(run, kind):
+    if kind in run["files"]:
+        run["files"].remove(kind)
+    _remove_file(os.path.join(_solve_folder(run), SOLVE_FILES[kind][0]))
 
 
 def _wait_for_latex(run):
@@ -1300,6 +1370,8 @@ def _wait_for_latex(run):
         engine, _ = _latex.engine(stopped)
         if engine is not None:
             return engine
+        if _latex.blocked():                        # not downloaded again: it would not run either
+            raise tex.TexError(tex.NOT_RUNNING)
         state = _latex.download
         if state is None or state["state"] != "running":
             if fetched:
@@ -1312,6 +1384,8 @@ def _wait_for_latex(run):
             if state.get("step") == "unpack":
                 run.update(step="Setting up LaTeX (only the first time)",
                            detail=f"Unpacking: {state['done']:,} of {state['total']:,} files")
+            elif state.get("step") == "check":
+                run.update(step="Setting up LaTeX (only the first time)", detail="Trying it out")
             else:
                 run.update(step="Downloading LaTeX (only the first time)",
                            detail=f"{state['done'] / 2**20:.0f} of {state['total'] / 2**20:.0f} MB")
@@ -1328,6 +1402,8 @@ def _typeset_and_write(run, client):
     too_wide = 0.8 * geometry["m"] * 72                         # points past the text that run off the sheet
     engine = _wait_for_latex(run)
     pdf = errors = wide = None
+    best = None             # the try that typeset with the fewest problems: (problems, pdf, errors, wide, body, source)
+    unfixed = None          # why Claude could not correct the LaTeX
     notes = [run["warning"]] if run.get("warning") else []
     for attempt in range(4):
         if stopped():
@@ -1338,6 +1414,8 @@ def _typeset_and_write(run, client):
         pdf, log = tex.run_latex(engine, source, stopped=stopped)
         errors, wide = tex.problems(log, first)
         wide = [(n, pt) for n, pt in wide if pt > too_wide]
+        if pdf is not None and (best is None or (len(errors), len(wide)) <= best[0]):
+            best = ((len(errors), len(wide)), pdf, errors, wide, run["body"], source)
         if (not errors and not wide) or client is None or attempt == 3:
             break
         if stopped():
@@ -1347,21 +1425,34 @@ def _typeset_and_write(run, client):
         run.update(step=f"{what}: Claude is correcting it", detail=f"Correction {attempt + 1} of 3")
         try:
             body, dollars = solver.fix(client, run["body"], errors, wide, size, sheet,
-                                       lambda *_: None, stopped)
-        except solver.SolveError as exc:
-            if pdf is None:
-                raise
-            run["dollars"] += exc.dollars               # the answers as they are, with the problem told
-            notes.append(f"Claude could not correct the LaTeX ({exc}).")
+                                       _claude_progress(run, stopped, False), stopped)
+        except solver.Stopped:
+            raise
+        except Exception as exc:                    # noqa: BLE001 - the answers as they are, with why
+            _add_cost(run, exc)
+            unfixed = str(exc) if isinstance(exc, solver.SolveError) else _claude_error(exc)
+            if unfixed is None:
+                app.logger.exception("correcting the LaTeX failed")
+                unfixed = f"something went wrong: {exc}"
+            unfixed = unfixed.rstrip(".")
             break
         run["dollars"] += dollars
         run["body"] = body
         _save_run(run)
+    if best is not None and best[1] is not pdf:
+        # Claude's last correction typeset worse than what came before: that is used.
+        _, pdf, errors, wide, run["body"], source = best
+        _write_solve_file(run, "tex", source)
+        _save_run(run)
+        notes.append("Claude's last correction made the LaTeX worse, so the version before it is used.")
     if pdf is None:
         where = f" (line {errors[0][0]} of the LaTeX)" if errors and errors[0][0] else ""
         reason = errors[0][1] if errors else "it stopped without saying why"
-        raise solver.SolveError(f"LaTeX could not typeset the answers{where}: {reason}. "
+        also = f" Claude could not correct it ({unfixed})." if unfixed else ""
+        raise solver.SolveError(f"LaTeX could not typeset the answers{where}: {reason}.{also} "
                                 "You can correct the LaTeX below and typeset it again.")
+    if unfixed:
+        notes.append(f"Claude could not correct the LaTeX ({unfixed}).")
     if errors:
         notes.append("LaTeX reported problems, so parts of the answers may be missing or wrong: "
                      + errors[0][1] + ". Check the typeset PDF.")
@@ -1372,6 +1463,9 @@ def _typeset_and_write(run, client):
                      "so the end may run off the sheet. Split it in the LaTeX below and typeset it again.")
     run["warning"] = " ".join(notes) or None
     _write_solve_file(run, "typeset", pdf)
+    if run.get("stale"):
+        _drop_solve_file(run, "handwritten")        # of the LaTeX before: replaced next
+        run["stale"] = False
     run.update(step="Writing the answers by hand", detail="")
     prof = Profile(PROFILES, opts["profile"])
     if not prof.exists() or not prof.glyphs:

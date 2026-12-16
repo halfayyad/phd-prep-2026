@@ -13,6 +13,7 @@ Only the Python standard library is used here: this runs before the app's
 own libraries exist.
 """
 import functools
+import hashlib
 import json
 import os
 import shutil
@@ -619,9 +620,27 @@ def install():
 
 def tex_elsewhere():
     """Where the app keeps the LaTeX it downloads when the app's own folder has
-    spaces or letters outside ASCII in its path (see hwlib/tex.py, folder)."""
+    spaces or letters outside ASCII in its path: a folder of this Windows
+    account's own in ProgramData (hwlib/tex.py, folder and account_key: keep
+    the two in step)."""
     base = os.environ.get("ProgramData")
-    return os.path.join(base, "HandwritingApp", "tex") if base and WINDOWS else None
+    if not (base and WINDOWS):
+        return None
+    home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
+    key = hashlib.sha1(home.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+    return os.path.join(base, "HandwritingApp", "tex-" + key)
+
+
+def remove_tex_elsewhere():
+    """Remove that folder, and ProgramData's HandwritingApp folder once it is empty."""
+    other = tex_elsewhere()
+    if other and os.path.isdir(other):
+        shutil.rmtree(other, ignore_errors=True)
+    if other:
+        try:
+            os.rmdir(os.path.dirname(other))         # only if no other account keeps its LaTeX there
+        except OSError:
+            pass
 
 
 def uninstall():
@@ -629,16 +648,19 @@ def uninstall():
     before = registered_dir()
     if before and not os.environ.get("HW_INSTALL_DIR") and os.path.normcase(before) != os.path.normcase(root):
         # Only with Python from the Microsoft Store and an install under AppData (see install_dir).
+        other = tex_elsewhere()
+        latex = (f"\n(and the LaTeX it downloaded, in {other})" if other and os.path.isdir(other) else "")
         fail(f"The app is installed in\n  {before}\n"
              "where this Python (the one from the Microsoft Store) cannot remove it.\n"
              "Install Python from https://www.python.org/downloads/ and run this file again,\n"
-             f"or delete that folder and the \"{NAME}\" icon yourself.")
+             f"or delete that folder and the \"{NAME}\" icon yourself{latex}.")
     say(f"Removing {NAME}")
     say(f"from {root}")
     say()
     if not os.path.isdir(root):
         remove_shortcuts()
         unregister()
+        remove_tex_elsewhere()                       # the LaTeX it downloaded, if the folder was deleted by hand
         say("It is not installed.")
         return
     close_running_app()
@@ -682,13 +704,7 @@ def uninstall():
                     pass
         if not keep:
             shutil.rmtree(root, ignore_errors=True)
-    other = tex_elsewhere()
-    if other and os.path.isdir(other):
-        shutil.rmtree(other, ignore_errors=True)
-        try:
-            os.rmdir(os.path.dirname(other))
-        except OSError:
-            pass
+    remove_tex_elsewhere()
     say("Removed.")
     if keep:
         say(f"Your handwriting profiles were kept in {os.path.join(root, 'data')}")
