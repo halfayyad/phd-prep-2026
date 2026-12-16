@@ -16,7 +16,6 @@ EFFORT, FIX_EFFORT = "high", "medium"
 MAX_TOKENS = 128000                    # the most Claude Opus 5.5 writes in one reply (thinking included)
 FALLBACKS = "server-side-fallback-2026-07-01"   # beta: a declined request is retried on another model
 TRIES = 4                              # a request Anthropic turns away for now (busy...) is sent up to 4 times
-STOP_WAIT = 120                        # seconds Stop waits for a request already on its way, for its cost
 CHARS_PER_TOKEN = 4                    # for the least a reply cut off cost: what it wrote, in tokens
 # Dollars per million tokens (input, output), for the estimate shown after a run.
 PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-opus-5": (5.0, 25.0), "claude-opus-4-8": (5.0, 25.0),
@@ -393,6 +392,7 @@ def _ask(client, system, content, effort, progress, stopped):
             if stopped():
                 raise Stopped()
             time.sleep(0.2)
+        progress("sending", attempt + 2)
     raise AssertionError("not reached")
 
 
@@ -431,15 +431,19 @@ def _retry_wait(exc, attempt):
 def _ask_once(client, system, content, effort, progress, stopped):
     """One try of _ask.  The request runs in a thread of its own, so that Stop
     works at once, even while Claude thinks and nothing arrives (the stream
-    then carries only pings, which the library does not pass on)."""
+    then carries only pings, which the library does not pass on).  It has a
+    connection of its own, which Stop cuts off wherever the request is: while
+    the questions are still being sent, they never reach Anthropic."""
+    import anthropic
     box, done = {"parts": []}, threading.Event()
+    http = anthropic.DefaultHttpxClient()
 
     def work():
         written = 0
         try:
             if box.get("abandoned"):
                 return
-            with client.with_options(max_retries=0).beta.messages.stream(
+            with client.with_options(max_retries=0, http_client=http).beta.messages.stream(
                     model=MODEL, max_tokens=MAX_TOKENS, system=system,
                     thinking={"type": "adaptive"}, output_config={"effort": effort},
                     messages=[{"role": "user", "content": content}],
@@ -463,30 +467,30 @@ def _ask_once(client, system, content, effort, progress, stopped):
         except BaseException as exc:                     # noqa: BLE001 - handed to the caller
             box["error"] = exc
         finally:
+            _close(http)
             done.set()
 
     threading.Thread(target=work, daemon=True).start()
     while not done.wait(0.2):
         if stopped():
             box["abandoned"] = True
-            stream = box.get("stream")
-            if stream is not None:
-                threading.Thread(target=_close, args=(stream,), daemon=True).start()
-            else:
-                # The questions are still being sent, or Anthropic has yet to take them: it
-                # charges for them all the same, which is known only once its reply begins.
-                progress("stopping", 0)
-                done.wait(STOP_WAIT)
+            threading.Thread(target=_close, args=(box.get("stream"), http), daemon=True).start()
+            done.wait(2.0)                         # what had arrived when it was cut off is counted
             raise Stopped(_least_cost(box), "".join(box["parts"]))
     if stopped():
         dollars = cost(box["final"].usage, box["final"].model) if "final" in box else _least_cost(box)
         raise Stopped(dollars, "".join(box["parts"]))
     if "error" in box:
         error = box["error"]
+        began, text = "started" in box, "".join(box["parts"])
+        if began and text.strip():
+            # The reply broke off partway (the connection broke, or Anthropic sent an error in
+            # it): what Claude had written is kept, as for a reply that ended early.
+            return text, _least_cost(box), "broken"
         try:
-            error.began = "started" in box         # a reply that broke off: not sent again
+            error.began = began                    # a reply that broke off: not sent again
             error.dollars = _least_cost(box)       # and paid for all the same,
-            error.floor = error.began              # at least that much
+            error.floor = began                    # at least that much
         except Exception:                          # noqa: BLE001 - only the estimate is lost
             pass
         raise error
@@ -509,11 +513,13 @@ def _ask_once(client, system, content, effort, progress, stopped):
     return text, dollars, "max_tokens" if final.stop_reason == "max_tokens" else None
 
 
-def _close(stream):
-    try:
-        stream.close()
-    except Exception:                                    # noqa: BLE001 - it is being given up anyway
-        pass
+def _close(*things):
+    for thing in things:
+        if thing is not None:
+            try:
+                thing.close()
+            except Exception:                            # noqa: BLE001 - it is being given up anyway
+                pass
 
 
 def _least_cost(box):

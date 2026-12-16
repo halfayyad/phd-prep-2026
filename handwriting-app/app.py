@@ -858,7 +858,8 @@ RUN_FILE = "run.json"
 RUN_KEYS = ("id", "created", "title", "state", "step", "detail", "error", "warning", "dollars", "report",
             "body", "files", "options", "retyped",
             "cost_floor",       # dollars is only the least it cost: a reply was cut off before Anthropic said
-            "stale")            # the PDFs are of the LaTeX from before (the new LaTeX is being, or failed to be, typeset)
+            "stale",            # the PDFs are of the LaTeX from before (the new LaTeX is being, or failed to be, typeset)
+            "answers_note")     # what is missing from Claude's answers: told again each time they are typeset
 
 
 def _claude_key():
@@ -940,6 +941,9 @@ def _claude_error(exc):
         if exc.status_code == 200:
             return f"Anthropic's reply broke off partway ({kind or 'no reason given'}). Try again."
         return f"Anthropic could not take this request ({exc.status_code}): {message}"
+    if getattr(exc, "began", False) and (isinstance(exc, anthropic.APIConnectionError) or _broken_connection(exc)):
+        return ("The connection to Anthropic broke off while Claude was working on the answers. "
+                "Check the internet connection and try again.")
     if isinstance(exc, anthropic.APIConnectionError):
         return "Anthropic could not be reached. Check the internet connection and try again."
     if _broken_connection(exc):
@@ -1124,7 +1128,7 @@ def _new_run(options, title):
     run = {"id": uuid.uuid4().hex[:12], "created": time.time(), "title": title, "state": "working",
            "step": "Starting", "detail": "", "error": None, "warning": None, "dollars": 0.0, "report": None,
            "body": None, "files": [], "options": options, "retyped": False, "cost_floor": False,
-           "stale": False, "stop": threading.Event()}
+           "stale": False, "answers_note": None, "stop": threading.Event()}
     os.makedirs(_solve_folder(run))             # first: a run that cannot be kept is never listed
     _save_run(run)
     with _solves_lock:
@@ -1265,15 +1269,20 @@ def _prepare_latex():
 
 def _claude_progress(run, stopped, writing):
     """What the page is told while Claude works (see solver._ask)."""
+    before = []                     # what the page said before it was told Anthropic is busy
+
     def progress(phase, n):
-        if phase == "stopping":
-            run.update(step="Stopping", detail="Waiting for Anthropic to take the questions already sent, "
-                                                "to know what they cost")
-        elif stopped():
+        if stopped():
             return
-        elif phase == "waiting":
+        if phase == "waiting":
+            if not before:
+                before.append((run["step"], run["detail"]))
             run.update(step="Anthropic is busy: Claude will be asked again in a moment",
                        detail=f"Try {n} of {solver.TRIES}")
+        elif phase == "sending":
+            if before:
+                step, detail = before.pop()
+                run.update(step=step, detail=detail)
         elif writing and phase == "thinking" and not n:
             run.update(step="Claude is working out the answers",
                        detail="This can take a few minutes for hard questions.")
@@ -1304,7 +1313,7 @@ def _solve_run(run, blocks):
                                                        opts["convert"]["page_size"],
                                                        _claude_progress(run, stopped, True), stopped)
             run["dollars"] += dollars
-            run.update(body=body, warning=note, cost_floor=bool(run.get("cost_floor") or partly))
+            run.update(body=body, warning=note, answers_note=note, cost_floor=bool(run.get("cost_floor") or partly))
             _save_run(run)
         _typeset_and_write(run, client)
         run.update(state="done", step="Done", detail="")
@@ -1355,12 +1364,6 @@ def _write_solve_file(run, kind, data):
         run["files"].append(kind)
 
 
-def _drop_solve_file(run, kind):
-    if kind in run["files"]:
-        run["files"].remove(kind)
-    _remove_file(os.path.join(_solve_folder(run), SOLVE_FILES[kind][0]))
-
-
 def _wait_for_latex(run):
     """The LaTeX to typeset with: the one on the computer, or one downloaded now."""
     stopped = run["stop"].is_set
@@ -1404,14 +1407,22 @@ def _typeset_and_write(run, client):
     pdf = errors = wide = None
     best = None             # the try that typeset with the fewest problems: (problems, pdf, errors, wide, body, source)
     unfixed = None          # why Claude could not correct the LaTeX
-    notes = [run["warning"]] if run.get("warning") else []
+    notes = [run["answers_note"]] if run.get("answers_note") else []        # answers missing, say
     for attempt in range(4):
         if stopped():
             raise solver.Stopped()
         source, first = solver.document(run["body"], size, sheet)
         _write_solve_file(run, "tex", source)
         run.update(step="Typesetting the answers", detail="")
-        pdf, log = tex.run_latex(engine, source, stopped=stopped)
+        try:
+            pdf, log = tex.run_latex(engine, source, stopped=stopped)
+        except tex.TexError as exc:
+            if attempt == 0:
+                raise
+            # Claude's correction does not typeset at all (LaTeX did not finish with it, say):
+            # what came before is used, below.
+            pdf, errors, wide = None, [(None, str(exc).rstrip("."))], []
+            break
         errors, wide = tex.problems(log, first)
         wide = [(n, pt) for n, pt in wide if pt > too_wide]
         if pdf is not None and (best is None or (len(errors), len(wide)) <= best[0]):
@@ -1462,10 +1473,9 @@ def _typeset_and_write(run, client):
         notes.append(f"{len(wide)} line{'s' if many else ''} {'are' if many else 'is'} too wide for the page{at}, "
                      "so the end may run off the sheet. Split it in the LaTeX below and typeset it again.")
     run["warning"] = " ".join(notes) or None
-    _write_solve_file(run, "typeset", pdf)
-    if run.get("stale"):
-        _drop_solve_file(run, "handwritten")        # of the LaTeX before: replaced next
-        run["stale"] = False
+    if not run.get("stale"):
+        _write_solve_file(run, "typeset", pdf)
+    # else the PDFs made before stay until both new ones are made: they are replaced together.
     run.update(step="Writing the answers by hand", detail="")
     prof = Profile(PROFILES, opts["profile"])
     if not prof.exists() or not prof.glyphs:
@@ -1477,8 +1487,10 @@ def _typeset_and_write(run, client):
             raise solver.Stopped()
         run.update(detail=f"Page {done} of {total}")
     out, report = render.convert_pdf(pdf, prof, progress=progress, **opts["convert"])
+    if run.get("stale"):
+        _write_solve_file(run, "typeset", pdf)
     _write_solve_file(run, "handwritten", out)
-    run["report"] = report
+    run.update(report=report, stale=False)
 
 
 def _busy():

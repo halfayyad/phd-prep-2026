@@ -944,6 +944,8 @@ function showRun(run) {
     if (run.body && !files.includes("handwritten")) $("solve-edit").open = true;
   } else {
     let text = (run.error || "It did not work.") + (run.retyped ? "" : dollars(run));
+    const note = run.warning || run.answers_note;           // answers missing, say: told whatever went wrong after
+    if (note) text += " " + note;
     if (run.stale && files.length) text += " The PDFs below were made from the LaTeX before your last change.";
     status(out, text, true);
     if (run.body) $("solve-edit").open = true;
