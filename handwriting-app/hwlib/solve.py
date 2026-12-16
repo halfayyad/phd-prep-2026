@@ -6,6 +6,7 @@ import io
 import os
 import re
 import socket
+import struct
 import threading
 import time
 
@@ -544,8 +545,15 @@ def _ask_once(client, system, content, effort, progress, stopped):
                 box["twins"].append(twin)
 
     def shut():
+        # Reset once closed (SO_LINGER 1, 0): what the system still holds to send is dropped, so
+        # questions not yet all delivered do not reach Anthropic whole, whatever had been queued.
+        linger = struct.pack("HH" if os.name == "nt" else "ii", 1, 0)
         with lock:
             for twin in box["twins"]:
+                try:
+                    twin.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+                except OSError:
+                    pass
                 try:
                     twin.shutdown(socket.SHUT_RDWR)
                 except OSError:
